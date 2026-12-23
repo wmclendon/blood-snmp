@@ -2,6 +2,8 @@
 
 Pure-Blood SNMP client library (`snmp`) and `bsnmpwalk`, a small walk/get CLI.
 
+Repository: https://github.com/wmclendon/blood-snmp
+
 The library has no C/FFI and no `net-snmp` dependency. It supports read-only SNMPv2c and SNMPv3 USM: `GET`, `GETNEXT`, `GETBULK`, and `walk`.
 
 Pinned toolchain: **Blood v0.0.19**. Blood is pre-alpha; APIs can change before 1.0.
@@ -97,39 +99,43 @@ SNMPv3 USM:
 - Authentication: HMAC-MD5-96, HMAC-SHA-1-96, HMAC-SHA-256-192.
 - Privacy: AES-128-CFB (RFC 3826).
 
-## Depend on `snmp` from `bloodline`
+## Depend on `snmp`
 
-The repository is private on Cursor Origin. Downstream packages such as `bloodline` depend on the `snmp` package inside this repo.
-
-Git tag `v0.1.0-alpha.1`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
+Add the library from Git tag `v0.1.0-alpha.1`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
 
 ```blood
 Package {
-    name: "bloodline"
+    name: "my-app"
     version: "0.1.0"
     deps: [
-        Dep {
-            name: "snmp",
-            source: .Git {
-                url: "https://origin.cursor.com/will-mclendon/blood-snmp.git",
-                tag: "v0.1.0-alpha.1",
-                path: "snmp"
-            },
-            caps: [.Net, .Clock]
-        }
+        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.1", path: "snmp" }, caps: [.Net, .Clock] }
     ]
 }
 ```
 
-Local path during development: Blood 0.0.19 path dependencies must be members of a workspace at their common ancestor.
+Then import `snmp` and run a GET or walk:
 
 ```blood
-Workspace { members: ["bloodline", "blood-snmp/snmp"] }
+let target = snmp.udp.resolve("127.0.0.1", 161)?
+let cfg = snmp.client.Config.v2c(target, "public")
+provide { snmp.transport.Transport.Live() } {
+    let c = snmp.client.Client.open(cfg)?
+    let oid = snmp.oid.parse("1.3.6.1.2.1.1.5.0")?
+    let vb = snmp.client.get_one(mut c, oid)?
+    let root = snmp.tables.parse_root(snmp.tables.SYSTEM)?
+    let walked = snmp.client.walk(mut c, root)?
+}
+```
+
+For a local checkout, Blood 0.0.19 path dependencies must be members of a workspace at their common ancestor:
+
+```blood
+Workspace { members: ["my-app", "blood-snmp/snmp"] }
 ```
 
 ```blood
 Package {
-    name: "bloodline"
+    name: "my-app"
     version: "0.1.0"
     deps: [
         Dep { name: "snmp", source: .Path { path: "../blood-snmp/snmp" } }

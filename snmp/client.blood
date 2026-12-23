@@ -27,7 +27,7 @@ pub enum Version {
     V3
 }
 
-/// Unified SNMPv2c / SNMPv3 client configuration for callers such as `bloodline`.
+/// Unified SNMPv2c / SNMPv3 client configuration.
 pub struct Config {
     pub target: std.sys.SocketAddr,
     pub version: Version,
