@@ -1,0 +1,116 @@
+namespace snmp.v3
+
+test "SNMPv3 noAuthNoPriv message encodes and decodes" {
+    let oids: Vec<snmp.oid.Oid> = []
+    oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+    let pdu = snmp.pdu.request(.Get, 42, oids, 0, 0)
+    let out = Outgoing {
+        msg_id: 7,
+        flags: FLAG_REPORTABLE,
+        engine_id: std.bytes.of_str("blood-snmp-v3"),
+        boots: 1,
+        time: 100,
+        user: std.bytes.of_str("v3noauth"),
+        context_engine_id: std.bytes.of_str("blood-snmp-v3"),
+        context_name: [],
+        pdu: pdu,
+        auth: .None,
+        auth_key: [],
+        priv_proto: .None,
+        priv_key: [],
+        salt: [],
+    }
+    let bytes = encode(out)?
+    assert is_v3(bytes)
+    let decoded = decode_unverified(bytes)?
+    assert decoded.header.msg_id == 7
+    assert decoded.header.security_model == 3
+    assert decoded.usm.boots == 1
+    assert decoded.usm.time == 100
+    assert decoded.scoped.pdu.kind is .Get
+    assert decoded.scoped.pdu.request_id == 42
+}
+
+test "SNMPv3 authPriv AES round trip verifies MAC and decrypts" {
+    let engine = std.bytes.of_str("blood-snmp-v3")
+    let auth_key = snmp.usm.localized_key(.Sha1, "authpass1234", engine)?
+    let priv_key = snmp.usm.localized_key(.Sha1, "privpass1234", engine)?
+    let oids: Vec<snmp.oid.Oid> = []
+    oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+    let pdu = snmp.pdu.request(.Get, 9, oids, 0, 0)
+    let salt: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let out = Outgoing {
+        msg_id: 11,
+        flags: request_flags(.AuthPriv),
+        engine_id: engine.clone(),
+        boots: 3,
+        time: 50,
+        user: std.bytes.of_str("v3authprivsha"),
+        context_engine_id: engine.clone(),
+        context_name: [],
+        pdu: pdu,
+        auth: .Sha1,
+        auth_key: auth_key.clone(),
+        priv_proto: .Aes128,
+        priv_key: priv_key.clone(),
+        salt: salt,
+    }
+    let bytes = encode(out)?
+    let decoded = decode(bytes, .Sha1, auth_key, priv_key)?
+    assert decoded.scoped.pdu.request_id == 9
+    assert decoded.usm.priv_params.len() == 8
+    assert decoded.usm.auth_params.len() == 12
+    let bad = try decode(bytes, .Sha1, auth_key, snmp.usm.localized_key(.Sha1, "wrongprivpass", engine)?)
+    assert bad is .Err(_)
+}
+
+test "Report PDU classification covers discovery and time sync" {
+    let unknown = report_pdu(1, OID_UNKNOWN_ENGINE, 1)?
+    assert unknown.kind is .Report
+    assert report_kind(unknown) is .UnknownEngine
+    let late = report_pdu(2, OID_NOT_IN_TIME, 1)?
+    assert report_kind(late) is .NotInTime
+    let digest = report_pdu(3, OID_WRONG_DIGEST, 1)?
+    assert report_kind(digest) is .WrongDigest
+}
+
+test "v3 client discovers the engine and GETs through the fake transport" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(snmp.mock.system_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = snmp.client.Client.v3(target(), "v3noauth", .NoAuthNoPriv, .None, "", .None, "", "", snmp.client.Options.default())
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            let vbs = snmp.client.get(mut c, oids)?
+            (vbs, c.engine_id.len(), c.requests)
+        }
+    }
+    Shared.release_mutex(move agent)
+    let triple = got?
+    assert triple.0.len() == 1
+    assert snmp.value.format_value(snmp.mock.clone_value(triple.0[0].value)) == "\"core-01\""
+    assert triple.1 > 0
+    assert triple.2 >= 2
+}
+
+test "v3 client resynchronizes after a notInTimeWindow Report" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.v3_not_in_time_once = true
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = snmp.client.Client.v3(target(), "v3noauth", .NoAuthNoPriv, .None, "", .None, "", "", snmp.client.Options.default())
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            snmp.client.get(mut c, oids)?
+        }
+    }
+    Shared.release_mutex(move agent)
+    let vbs = got?
+    assert vbs.len() == 1
+    assert vbs[0].value is .OctetString(_)
+}
+
+priv fn target() -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(161)
+}

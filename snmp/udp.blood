@@ -1,0 +1,126 @@
+namespace snmp.udp
+
+// Live UDP helpers: resolve a host and bind a loopback socket for tests.
+
+priv fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn io_error(err: std.sys.IoError) -> snmp.errors.Error {
+    snmp.errors.network(err.path)
+}
+
+/// Live UDP transport: one ephemeral socket, poll-based timeouts, ignore foreign sources.
+pub layer snmp.transport.Transport.Live(): snmp.transport.Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { snmp.errors.Error } {
+    let fd: std.os.Fd = bind_socket()?
+    defer close_fd(move fd)
+    fn exchange(target: std.sys.SocketAddr, request: [u8], timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error } {
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch { err => fail io_error(err) }
+        let sent = try { std.sys.Net.send_to(fd, target, request)? } catch { err => fail io_error(err) }
+        if sent != request.len() {
+            fail snmp.errors.network("short UDP send")
+        }
+        let deadline = std.sys.Clock.now() + timeout_ns
+        let poll = try { std.sys.Poll.open()? } catch { err => fail io_error(err) }
+        try {
+            std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        } catch {
+            err => {
+                std.sys.Poll.close(mut poll) ?? ()
+                fail io_error(err)
+            },
+        }
+        let ready: Vec<std.sys.PollEvent> = []
+        let result: Option<Vec<u8>> = .None
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                break
+            }
+            let remain = deadline - now
+            let n = try { std.sys.Poll.wait(mut poll, mut ready, .Some(remain))? } catch { err => fail io_error(err) }
+            if n == 0 {
+                break
+            }
+            let inbox = std.bytes.Bytes.with_capacity(65535)
+            let got: Option<std.sys.DatagramInfo> = try {
+                Option.Some(std.sys.Net.recv_from(fd, mut inbox, 65535)?)
+            } catch {
+                err => {
+                    if err.kind is .WouldBlock {
+                        Option.None
+                    } else {
+                        fail io_error(err)
+                    }
+                },
+            }
+            if got is .Some(info) {
+                if info.addr == target {
+                    result = .Some(bytes_of(inbox))
+                    break
+                }
+            }
+            continue
+        }
+        std.sys.Poll.close(mut poll) ?? ()
+        result
+    }
+}
+
+priv fn bind_socket() -> std.os.Fd needs { std.sys.Net } fails { snmp.errors.Error } {
+    try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    } catch {
+        err => fail io_error(err),
+    }
+}
+
+priv fn bytes_of(move buf: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Resolves `host` to a socket address. IP literals skip DNS.
+pub fn resolve(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { snmp.errors.Error } {
+    let parsed: Option<std.sys.SocketAddr> = try { Option.Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch { std.Malformed { .. } => Option.None }
+    if parsed is .Some(addr) {
+        return addr
+    }
+    let hosts = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        err => {
+            let _ = err
+            fail snmp.errors.Error.Dns(host.clone())
+        },
+    }
+    let addrs = try {
+        std.sys.SocketAddr.from_dns(hosts, port)?
+    } catch {
+        std.Malformed { .. } => fail snmp.errors.Error.Dns(host.clone()),
+    }
+    if addrs.len() == 0 {
+        fail snmp.errors.Error.Dns(host.clone())
+    }
+    addrs[0]
+}
+
+/// Binds an ephemeral UDP socket on loopback and returns `(raw_fd, port)`.
+pub fn bind_loopback() -> (i32, u16) needs { std.sys.Net } fails { snmp.errors.Error } {
+    let fd = try {
+        std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    } catch {
+        err => fail io_error(err),
+    }
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let port = std.sys.Net.local_port(fd)?
+        Option.Some(port)
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail io_error(err)
+        },
+    }
+    let port = ready ?? 0
+    (std.os.into_raw(move fd), port)
+}

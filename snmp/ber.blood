@@ -1,0 +1,340 @@
+namespace snmp.ber
+
+// Minimal ASN.1 BER codec for the tags SNMP uses. Every read is bounds-checked.
+
+/// Maximum accepted SNMP datagram size.
+pub const MAX_PACKET: u64 = 65535
+
+/// Maximum SEQUENCE nesting depth.
+pub const MAX_DEPTH: u64 = 32
+
+// ASN.1 / SNMP BER tags used by this codec.
+/// INTEGER tag.
+pub const TAG_INTEGER: u8 = 2
+/// OCTET STRING tag.
+pub const TAG_OCTET_STRING: u8 = 4
+/// NULL tag.
+pub const TAG_NULL: u8 = 5
+/// OBJECT IDENTIFIER tag.
+pub const TAG_OID: u8 = 6
+/// SEQUENCE tag.
+pub const TAG_SEQUENCE: u8 = 48
+/// IpAddress application tag.
+pub const TAG_IPADDRESS: u8 = 64
+/// Counter32 application tag.
+pub const TAG_COUNTER32: u8 = 65
+/// Gauge32 / Unsigned32 application tag.
+pub const TAG_GAUGE32: u8 = 66
+/// TimeTicks application tag.
+pub const TAG_TIMETICKS: u8 = 67
+/// Opaque application tag.
+pub const TAG_OPAQUE: u8 = 68
+/// Counter64 application tag.
+pub const TAG_COUNTER64: u8 = 70
+/// noSuchObject exception tag.
+pub const TAG_NO_SUCH_OBJECT: u8 = 128
+/// noSuchInstance exception tag.
+pub const TAG_NO_SUCH_INSTANCE: u8 = 129
+/// endOfMibView exception tag.
+pub const TAG_END_OF_MIB_VIEW: u8 = 130
+/// GetRequest-PDU tag.
+pub const TAG_GET_REQUEST: u8 = 160
+/// GetNextRequest-PDU tag.
+pub const TAG_GET_NEXT: u8 = 161
+/// Response-PDU tag.
+pub const TAG_RESPONSE: u8 = 162
+/// GetBulkRequest-PDU tag.
+pub const TAG_GET_BULK: u8 = 165
+/// Report-PDU tag.
+pub const TAG_REPORT: u8 = 168
+
+/// A decoded tag-length-value header.
+@derive(Copy, Eq)
+pub struct Header {
+    pub tag: u8,
+    pub header_len: u64,
+    pub content_len: u64,
+}
+
+/// Total TLV size.
+pub fn Header.tlv_len(h: Header) -> u64 {
+    h.header_len + h.content_len
+}
+
+/// Reads one byte at `at`, failing if it is past `end` or the buffer.
+pub fn read_byte(data: [u8], at: u64, end: u64) -> u8 fails { snmp.errors.Error } {
+    if at >= end || at >= data.len() {
+        fail snmp.errors.decode("truncated BER value")
+    }
+    data[at]
+}
+
+/// Parses a definite-length BER header at `at`. Rejects indefinite and overlong forms.
+pub fn read_header(data: [u8], at: u64, end: u64) -> Header fails { snmp.errors.Error } {
+    if end > data.len() {
+        fail snmp.errors.decode("BER end past buffer")
+    }
+    let tag = read_byte(data, at, end)?
+    if (tag & 31) == 31 {
+        fail snmp.errors.decode("high-tag-number form is not supported")
+    }
+    let len_at = at + 1
+    let first = read_byte(data, len_at, end)?
+    if first == 128 {
+        fail snmp.errors.decode("indefinite BER length is not supported")
+    }
+    if first < 128 {
+        let content_len = first.to_u64()
+        let header_len: u64 = 2
+        if at + header_len + content_len > end {
+            fail snmp.errors.decode("BER length runs past the end of the buffer")
+        }
+        return Header { tag: tag, header_len: header_len, content_len: content_len }
+    }
+    let nbytes = (first & 127).to_u64()
+    if nbytes == 0 || nbytes > 4 {
+        fail snmp.errors.decode("absurd BER length-of-length")
+    }
+    if len_at + 1 + nbytes > end {
+        fail snmp.errors.decode("truncated BER length")
+    }
+    let content_len: u64 = 0
+    for i in 0..nbytes {
+        let b = read_byte(data, len_at + 1 + i, end)?
+        if content_len > (std.u64.MAX >> 8) {
+            fail snmp.errors.decode("BER length overflow")
+        }
+        content_len = (content_len << 8) | b.to_u64()
+    }
+    if content_len > MAX_PACKET {
+        fail snmp.errors.decode("BER length exceeds packet cap")
+    }
+    let header_len = 2 + nbytes
+    if at + header_len + content_len > end {
+        fail snmp.errors.decode("BER length runs past the end of the buffer")
+    }
+    Header { tag: tag, header_len: header_len, content_len: content_len }
+}
+
+/// Writes a definite BER length.
+pub fn write_len(mut out: std.bytes.Bytes, n: u64) fails { snmp.errors.Error } {
+    if n > MAX_PACKET {
+        fail snmp.errors.decode("BER length exceeds packet cap")
+    }
+    if n < 128 {
+        out.push_byte(n.to_u8())
+        return
+    }
+    if n <= 255 {
+        out.push_byte(129)
+        out.push_byte(n.to_u8())
+        return
+    }
+    if n <= 65535 {
+        out.push_byte(130)
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte(n.to_u8())
+        return
+    }
+    out.push_byte(131)
+    out.push_byte((n >> 16).to_u8())
+    out.push_byte((n >> 8).to_u8())
+    out.push_byte(n.to_u8())
+}
+
+/// Appends `tag`, length, and `contents`.
+pub fn write_tlv(mut out: std.bytes.Bytes, tag: u8, contents: [u8]) fails { snmp.errors.Error } {
+    out.push_byte(tag)
+    write_len(mut out, contents.len())?
+    out.push_bytes(contents)
+}
+
+/// Encodes a signed INTEGER in minimal two's-complement form.
+pub fn encode_integer(mut out: std.bytes.Bytes, value: i64) fails { snmp.errors.Error } {
+    let bytes = integer_bytes(value)
+    write_tlv(mut out, TAG_INTEGER, bytes)?
+}
+
+priv fn integer_bytes(value: i64) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    let v = value
+    if v == 0 {
+        raw.push(0)
+        return raw
+    }
+    // Collect little-endian until the remaining bits are a sign extension of the last byte.
+    loop {
+        raw.push(v.to_u8())
+        let next = v >> 8
+        let last = raw[raw.len() - 1]
+        let sign_clear = (last & 128) == 0
+        if (next == 0 && sign_clear) || (next == -1 && !sign_clear) {
+            break
+        }
+        v = next
+        continue
+    }
+    let be: Vec<u8> = []
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        be.push(raw[i])
+    }
+    be
+}
+
+/// Encodes an unsigned application integer (Counter32, Gauge32, TimeTicks, Counter64).
+pub fn encode_unsigned(mut out: std.bytes.Bytes, tag: u8, value: u64) fails { snmp.errors.Error } {
+    let bytes = unsigned_bytes(value)
+    write_tlv(mut out, tag, bytes)?
+}
+
+priv fn unsigned_bytes(value: u64) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    let v = value
+    if v == 0 {
+        raw.push(0)
+        return raw
+    }
+    loop {
+        raw.push(v.to_u8())
+        v = v >> 8
+        if v == 0 {
+            break
+        }
+        continue
+    }
+    let be: Vec<u8> = []
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        be.push(raw[i])
+    }
+    if (be[0] & 128) != 0 {
+        let padded: Vec<u8> = []
+        padded.push(0)
+        for b in be {
+            padded.push(b)
+        }
+        return padded
+    }
+    be
+}
+
+/// Encodes NULL.
+pub fn encode_null(mut out: std.bytes.Bytes) fails { snmp.errors.Error } {
+    write_tlv(mut out, TAG_NULL, b"")?
+}
+
+/// Encodes an OCTET STRING.
+pub fn encode_octet_string(mut out: std.bytes.Bytes, bytes: [u8]) fails { snmp.errors.Error } {
+    write_tlv(mut out, TAG_OCTET_STRING, bytes)?
+}
+
+/// Encodes an OBJECT IDENTIFIER.
+pub fn encode_oid(mut out: std.bytes.Bytes, oid: snmp.oid.Oid) fails { snmp.errors.Error } {
+    let contents = std.bytes.Bytes.new()
+    snmp.oid.encode_contents(oid, mut contents)?
+    write_tlv(mut out, TAG_OID, contents)?
+}
+
+/// Encodes an IpAddress (exactly 4 octets).
+pub fn encode_ip(mut out: std.bytes.Bytes, octets: [u8; 4]) fails { snmp.errors.Error } {
+    write_tlv(mut out, TAG_IPADDRESS, octets)?
+}
+
+/// Wraps already-encoded contents in a constructed tag.
+pub fn encode_constructed(mut out: std.bytes.Bytes, tag: u8, contents: [u8]) fails { snmp.errors.Error } {
+    write_tlv(mut out, tag, contents)?
+}
+
+/// Decodes a signed INTEGER at `at`. Returns `(value, next_offset)`.
+pub fn decode_integer(data: [u8], at: u64, end: u64) -> (i64, u64) fails { snmp.errors.Error } {
+    let h = read_header(data, at, end)?
+    if h.tag != TAG_INTEGER {
+        fail snmp.errors.decode("expected INTEGER")
+    }
+    let start = at + h.header_len
+    let value = decode_signed(data, start, h.content_len)?
+    (value, start + h.content_len)
+}
+
+/// Decodes signed two's-complement contents.
+pub fn decode_signed(data: [u8], at: u64, len: u64) -> i64 fails { snmp.errors.Error } {
+    if len == 0 {
+        fail snmp.errors.decode("empty INTEGER")
+    }
+    if len > 8 {
+        fail snmp.errors.decode("INTEGER wider than 64 bits")
+    }
+    if at + len > data.len() {
+        fail snmp.errors.decode("truncated INTEGER")
+    }
+    let first = data[at]
+    let acc: i64 = if (first & 128) != 0 { -1 } else { 0 }
+    for i in 0..len {
+        let b = data[at + i]
+        acc = (acc << 8) | b.to_i64()
+    }
+    acc
+}
+
+/// Decodes an unsigned application integer, accepting a leading 0x00 pad.
+pub fn decode_unsigned_tlv(data: [u8], at: u64, end: u64, tag: u8) -> (u64, u64) fails { snmp.errors.Error } {
+    let h = read_header(data, at, end)?
+    if h.tag != tag {
+        fail snmp.errors.decode("unexpected unsigned application tag")
+    }
+    let start = at + h.header_len
+    let value = decode_unsigned_contents(data, start, h.content_len)?
+    (value, start + h.content_len)
+}
+
+/// Decodes unsigned contents. Rejects empty, negative, and oversized values.
+pub fn decode_unsigned_contents(data: [u8], at: u64, len: u64) -> u64 fails { snmp.errors.Error } {
+    if len == 0 {
+        fail snmp.errors.decode("empty unsigned integer")
+    }
+    if at + len > data.len() {
+        fail snmp.errors.decode("truncated unsigned integer")
+    }
+    let start = at
+    let n = len
+    let padded = false
+    if data[start] == 0 && n > 1 {
+        start += 1
+        n -= 1
+        padded = true
+    }
+    if n > 8 {
+        fail snmp.errors.decode("unsigned integer wider than 64 bits")
+    }
+    if !padded && (data[start] & 128) != 0 {
+        fail snmp.errors.decode("negative unsigned integer")
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        acc = (acc << 8) | data[start + i].to_u64()
+    }
+    acc
+}
+
+/// Copies `len` bytes starting at `at`.
+pub fn copy_bytes(data: [u8], at: u64, len: u64) -> Vec<u8> fails { snmp.errors.Error } {
+    if at + len > data.len() {
+        fail snmp.errors.decode("truncated byte copy")
+    }
+    let out: Vec<u8> = []
+    for i in 0..len {
+        out.push(data[at + i])
+    }
+    out
+}
+
+/// Enters a nested constructed value, enforcing the depth cap.
+pub fn enter(depth: u64) -> u64 fails { snmp.errors.Error } {
+    if depth >= MAX_DEPTH {
+        fail snmp.errors.decode("BER nesting too deep")
+    }
+    depth + 1
+}

@@ -1,0 +1,289 @@
+namespace snmp.oid
+
+// SNMP object identifiers: parse, format, prefix/index helpers, and BER contents.
+
+/// Maximum number of arcs accepted in one OID.
+pub const MAX_ARCS: u64 = 128
+
+/// An SNMP object identifier stored as unsigned 32-bit subidentifiers.
+@derive(Eq)
+pub struct Oid {
+    pub arcs: Vec<u32>,
+}
+
+/// Builds an OID from arcs. The caller is responsible for SNMP arc rules.
+pub fn Oid.from_arcs(move arcs: Vec<u32>) -> Oid {
+    Oid { arcs: arcs }
+}
+
+/// Number of arcs.
+pub fn Oid.len(o: Oid) -> u64 {
+    o.arcs.len()
+}
+
+/// Parses dotted text with or without a leading dot.
+pub fn parse(text: str) -> Oid fails { snmp.errors.Error } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail snmp.errors.Error.BadOid(text.clone())
+    }
+    let parts = trimmed.split(".")
+    let start: u64 = 0
+    if trimmed.starts_with(".") {
+        if parts.len() == 0 || !parts[0].is_empty() {
+            fail snmp.errors.Error.BadOid(text.clone())
+        }
+        start = 1
+    }
+    if parts.len() < start + 2 {
+        fail snmp.errors.Error.BadOid(text.clone())
+    }
+    if parts.len() - start > MAX_ARCS {
+        fail snmp.errors.Error.BadOid(text.clone())
+    }
+    let arcs: Vec<u32> = []
+    for i in start..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() {
+            fail snmp.errors.Error.BadOid(text.clone())
+        }
+        if !all_digits(part) {
+            fail snmp.errors.Error.BadOid(text.clone())
+        }
+        let n = try {
+            std.num.parse_u64(part)?
+        } catch {
+            std.Malformed { .. } => {
+                fail snmp.errors.Error.BadOid(text.clone())
+            },
+            std.Overflow {} => {
+                fail snmp.errors.Error.BadOid(text.clone())
+            },
+        }
+        if n > std.u32.MAX.to_u64() {
+            fail snmp.errors.Error.BadOid(text.clone())
+        }
+        arcs.push(n.to_u32())
+    }
+    let first = arcs[0]
+    let second = arcs[1]
+    if first > 2 {
+        fail snmp.errors.Error.BadOid(text.clone())
+    }
+    if first < 2 && second > 39 {
+        fail snmp.errors.Error.BadOid(text.clone())
+    }
+    Oid { arcs: arcs }
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats as dotted text. `leading_dot` matches `net-snmp` output.
+pub fn format(o: Oid, leading_dot: bool) -> str {
+    let out = ""
+    if leading_dot {
+        out.push(".")
+    }
+    for i in 0..o.arcs.len() {
+        if i > 0 {
+            out.push(".")
+        }
+        out.push_u64(o.arcs[i].to_u64())
+    }
+    out
+}
+
+/// True when `prefix` is a prefix of `oid` (including equality).
+pub fn is_prefix_of(prefix: Oid, oid: Oid) -> bool {
+    if prefix.arcs.len() > oid.arcs.len() {
+        return false
+    }
+    for i in 0..prefix.arcs.len() {
+        if prefix.arcs[i] != oid.arcs[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Lexicographic comparison of two OIDs.
+pub fn cmp(a: Oid, b: Oid) -> Ordering {
+    let n = if a.arcs.len() < b.arcs.len() { a.arcs.len() } else { b.arcs.len() }
+    for i in 0..n {
+        if a.arcs[i] < b.arcs[i] {
+            return .Less
+        }
+        if a.arcs[i] > b.arcs[i] {
+            return .Greater
+        }
+    }
+    if a.arcs.len() < b.arcs.len() {
+        .Less
+    } else if a.arcs.len() > b.arcs.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// True when `a` is strictly less than `b` in lexicographic order.
+pub fn less(a: Oid, b: Oid) -> bool {
+    cmp(a, b) is .Less
+}
+
+/// Last arc of `oid`. Useful as a scalar instance (`.0`) or a one-arc table index.
+pub fn last_arc(o: Oid) -> u32 fails { snmp.errors.Error } {
+    if o.arcs.len() == 0 {
+        fail snmp.errors.decode("OID has no arcs")
+    }
+    o.arcs[o.arcs.len() - 1]
+}
+
+/// Appends one arc and returns the new OID.
+pub fn append_arc(o: Oid, arc: u32) -> Oid {
+    let arcs = o.arcs.clone()
+    arcs.push(arc)
+    Oid { arcs: arcs }
+}
+
+/// Arcs of `oid` that follow `prefix`. Fails when `prefix` is not a prefix of `oid`.
+pub fn suffix(prefix: Oid, oid: Oid) -> Oid fails { snmp.errors.Error } {
+    if !is_prefix_of(prefix, oid) {
+        fail snmp.errors.decode("OID is not under the given prefix")
+    }
+    let arcs: Vec<u32> = []
+    for i in prefix.arcs.len()..oid.arcs.len() {
+        arcs.push(oid.arcs[i])
+    }
+    Oid { arcs: arcs }
+}
+
+/// Table index arcs of `instance` after a column or table `prefix`.
+///
+/// For `ifDescr.5` under `ifDescr` (`1.3.6.1.2.1.2.2.1.2`) this returns `[5]`.
+/// For `ipAdEntAddr.10.0.0.1` it returns the four IP arcs.
+pub fn index_arcs(prefix: Oid, instance: Oid) -> Vec<u32> fails { snmp.errors.Error } {
+    let rest = suffix(prefix, instance)?
+    rest.arcs
+}
+
+/// Encodes OID contents (no tag or length) in BER.
+pub fn encode_contents(o: Oid, mut out: std.bytes.Bytes) fails { snmp.errors.Error } {
+    if o.arcs.len() < 2 {
+        fail snmp.errors.decode("OID needs at least two arcs")
+    }
+    let first = o.arcs[0]
+    let second = o.arcs[1]
+    if first > 2 {
+        fail snmp.errors.decode("OID first arc out of range")
+    }
+    if first < 2 && second > 39 {
+        fail snmp.errors.decode("OID second arc out of range")
+    }
+    let head = first.to_u64() * 40 + second.to_u64()
+    if head > std.u32.MAX.to_u64() {
+        fail snmp.errors.decode("OID first subidentifier overflow")
+    }
+    encode_subid(head.to_u32(), mut out)
+    for i in 2..o.arcs.len() {
+        encode_subid(o.arcs[i], mut out)
+    }
+}
+
+priv fn encode_subid(n: u32, mut out: std.bytes.Bytes) {
+    if n < 128 {
+        out.push_byte(n.to_u8())
+        return
+    }
+    let stack: Vec<u8> = []
+    let v = n
+    stack.push((v & 127).to_u8())
+    v = v >> 7
+    while v > 0 {
+        stack.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(stack[i])
+    }
+}
+
+/// Decodes OID contents from `data[at..end]`. Returns the OID and the new offset.
+pub fn decode_contents(data: [u8], at: u64, end: u64) -> (Oid, u64) fails { snmp.errors.Error } {
+    if at >= end {
+        fail snmp.errors.decode("empty OID contents")
+    }
+    let arcs: Vec<u32> = []
+    let off = at
+    let first_pair = decode_subid(data, mut off, end)?
+    let first = if first_pair < 40 {
+        0
+    } else if first_pair < 80 {
+        1
+    } else {
+        2
+    }
+    let second = if first == 0 {
+        first_pair
+    } else if first == 1 {
+        first_pair - 40
+    } else {
+        first_pair - 80
+    }
+    arcs.push(first)
+    arcs.push(second)
+    while off < end {
+        if arcs.len() >= MAX_ARCS {
+            fail snmp.errors.decode("OID has too many arcs")
+        }
+        let sub = decode_subid(data, mut off, end)?
+        arcs.push(sub)
+    }
+    (Oid { arcs: arcs }, off)
+}
+
+priv fn decode_subid(data: [u8], mut at: u64, end: u64) -> u32 fails { snmp.errors.Error } {
+    if at >= end {
+        fail snmp.errors.decode("truncated OID subidentifier")
+    }
+    let acc: u64 = 0
+    let bytes: u64 = 0
+    loop {
+        if at >= end {
+            fail snmp.errors.decode("unterminated OID subidentifier")
+        }
+        if bytes >= 5 {
+            fail snmp.errors.decode("overlong OID subidentifier")
+        }
+        let b = data[at]
+        at += 1
+        bytes += 1
+        if bytes == 1 && b == 128 {
+            fail snmp.errors.decode("overlong OID subidentifier")
+        }
+        if acc > (std.u32.MAX.to_u64() >> 7) {
+            fail snmp.errors.decode("OID subidentifier overflow")
+        }
+        acc = (acc << 7) | (b & 127).to_u64()
+        if acc > std.u32.MAX.to_u64() {
+            fail snmp.errors.decode("OID subidentifier overflow")
+        }
+        if (b & 128) == 0 {
+            break acc.to_u32()
+        }
+        continue
+    }
+}

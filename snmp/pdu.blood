@@ -1,0 +1,189 @@
+namespace snmp.pdu
+
+// SNMP PDUs, varbinds, and error-status names.
+
+/// SNMP PDU kinds used by this client.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// GetRequest-PDU.
+    Get
+    /// GetNextRequest-PDU.
+    GetNext
+    /// Response-PDU.
+    Response
+    /// GetBulkRequest-PDU.
+    GetBulk
+    /// SNMPv3 Report-PDU.
+    Report
+}
+
+/// One `{ name, value }` variable binding.
+pub struct Varbind {
+    pub oid: snmp.oid.Oid,
+    pub value: snmp.value.Value,
+}
+
+/// An SNMPv2c PDU. For GetBulk, `error_status` and `error_index` carry
+/// `non_repeaters` and `max_repetitions`.
+pub struct Pdu {
+    pub kind: Kind,
+    pub request_id: i64,
+    pub error_status: i64,
+    pub error_index: i64,
+    pub varbinds: Vec<Varbind>,
+}
+
+/// Maps a numeric error-status to its RFC 3416 name.
+pub fn status_name(code: i64) -> str {
+    match code {
+        0 => "noError",
+        1 => "tooBig",
+        2 => "noSuchName",
+        3 => "badValue",
+        4 => "readOnly",
+        5 => "genErr",
+        6 => "noAccess",
+        7 => "wrongType",
+        8 => "wrongLength",
+        9 => "wrongEncoding",
+        10 => "wrongValue",
+        11 => "noCreation",
+        12 => "inconsistentValue",
+        13 => "resourceUnavailable",
+        14 => "commitFailed",
+        15 => "undoFailed",
+        16 => "authorizationError",
+        17 => "notWritable",
+        18 => "inconsistentName",
+        _ => "unknown",
+    }
+}
+
+/// BER tag for a PDU kind.
+pub fn kind_tag(k: Kind) -> u8 {
+    match k {
+        .Get => snmp.ber.TAG_GET_REQUEST,
+        .GetNext => snmp.ber.TAG_GET_NEXT,
+        .Response => snmp.ber.TAG_RESPONSE,
+        .GetBulk => snmp.ber.TAG_GET_BULK,
+        .Report => snmp.ber.TAG_REPORT,
+    }
+}
+
+/// PDU kind from a BER tag.
+pub fn kind_of(tag: u8) -> Kind fails { snmp.errors.Error } {
+    match tag {
+        160 => .Get,
+        161 => .GetNext,
+        162 => .Response,
+        165 => .GetBulk,
+        168 => .Report,
+        _ => fail snmp.errors.decode("unsupported PDU tag"),
+    }
+}
+
+/// Encodes one varbind SEQUENCE.
+pub fn encode_varbind(mut out: std.bytes.Bytes, vb: Varbind) fails { snmp.errors.Error } {
+    let body = std.bytes.Bytes.new()
+    snmp.ber.encode_oid(mut body, vb.oid)?
+    snmp.value.encode(mut body, vb.value)?
+    snmp.ber.encode_constructed(mut out, snmp.ber.TAG_SEQUENCE, body)?
+}
+
+/// Encodes a PDU including its context-specific tag.
+pub fn encode(mut out: std.bytes.Bytes, p: Pdu) fails { snmp.errors.Error } {
+    let body = std.bytes.Bytes.new()
+    snmp.ber.encode_integer(mut body, p.request_id)?
+    snmp.ber.encode_integer(mut body, p.error_status)?
+    snmp.ber.encode_integer(mut body, p.error_index)?
+    let vbs = std.bytes.Bytes.new()
+    for vb in p.varbinds {
+        encode_varbind(mut vbs, vb)?
+    }
+    snmp.ber.encode_constructed(mut body, snmp.ber.TAG_SEQUENCE, vbs)?
+    snmp.ber.encode_constructed(mut out, kind_tag(p.kind), body)?
+}
+
+/// Decodes one varbind SEQUENCE at `at`.
+pub fn decode_varbind(data: [u8], at: u64, end: u64, depth: u64) -> (Varbind, u64) fails { snmp.errors.Error } {
+    let _ = snmp.ber.enter(depth)?
+    let h = snmp.ber.read_header(data, at, end)?
+    if h.tag != snmp.ber.TAG_SEQUENCE {
+        fail snmp.errors.decode("varbind is not a SEQUENCE")
+    }
+    let start = at + h.header_len
+    let stop = start + h.content_len
+    let oid_pair = decode_oid_tlv(data, start, stop)?
+    let val_pair = snmp.value.decode(data, oid_pair.1, stop)?
+    if val_pair.1 != stop {
+        fail snmp.errors.decode("trailing bytes in varbind")
+    }
+    (Varbind { oid: oid_pair.0, value: val_pair.0 }, at + h.tlv_len())
+}
+
+priv fn decode_oid_tlv(data: [u8], at: u64, end: u64) -> (snmp.oid.Oid, u64) fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, at, end)?
+    if h.tag != snmp.ber.TAG_OID {
+        fail snmp.errors.decode("expected OBJECT IDENTIFIER")
+    }
+    let start = at + h.header_len
+    let stop = start + h.content_len
+    let pair = snmp.oid.decode_contents(data, start, stop)?
+    (pair.0, stop)
+}
+
+/// Decodes a PDU TLV at `at`.
+pub fn decode(data: [u8], at: u64, end: u64, depth: u64) -> (Pdu, u64) fails { snmp.errors.Error } {
+    let next_depth = snmp.ber.enter(depth)?
+    let h = snmp.ber.read_header(data, at, end)?
+    let kind = kind_of(h.tag)?
+    let start = at + h.header_len
+    let stop = start + h.content_len
+    let id_pair = snmp.ber.decode_integer(data, start, stop)?
+    let st_pair = snmp.ber.decode_integer(data, id_pair.1, stop)?
+    let ix_pair = snmp.ber.decode_integer(data, st_pair.1, stop)?
+    let list_h = snmp.ber.read_header(data, ix_pair.1, stop)?
+    if list_h.tag != snmp.ber.TAG_SEQUENCE {
+        fail snmp.errors.decode("variable-bindings is not a SEQUENCE")
+    }
+    let list_start = ix_pair.1 + list_h.header_len
+    let list_stop = list_start + list_h.content_len
+    if list_stop != stop {
+        fail snmp.errors.decode("trailing bytes in PDU")
+    }
+    let varbinds: Vec<Varbind> = []
+    let off = list_start
+    while off < list_stop {
+        let _ = snmp.ber.enter(next_depth)?
+        let vb = decode_varbind(data, off, list_stop, next_depth)?
+        varbinds.push(vb.0)
+        off = vb.1
+        continue
+    }
+    if off != list_stop {
+        fail snmp.errors.decode("truncated variable-bindings")
+    }
+    let p = Pdu {
+        kind: kind,
+        request_id: id_pair.0,
+        error_status: st_pair.0,
+        error_index: ix_pair.0,
+        varbinds: varbinds,
+    }
+    (p, at + h.tlv_len())
+}
+
+/// Builds a request PDU with Null values for each OID.
+pub fn request(kind: Kind, request_id: i64, oids: Vec<snmp.oid.Oid>, error_status: i64, error_index: i64) -> Pdu {
+    let varbinds: Vec<Varbind> = []
+    for oid in oids {
+        varbinds.push(Varbind { oid: oid.clone(), value: .Null })
+    }
+    Pdu {
+        kind: kind,
+        request_id: request_id,
+        error_status: error_status,
+        error_index: error_index,
+        varbinds: varbinds,
+    }
+}

@@ -1,0 +1,73 @@
+namespace snmp.client
+
+test "OID suffix and table index helpers extract ifIndex and IP arcs" {
+    let ifdescr = snmp.oid.parse("1.3.6.1.2.1.2.2.1.2")?
+    let inst = snmp.oid.parse("1.3.6.1.2.1.2.2.1.2.5")?
+    let idx = snmp.oid.index_arcs(ifdescr, inst)?
+    assert idx.len() == 1
+    assert idx[0] == 5
+    assert snmp.oid.last_arc(inst)? == 5
+    let ipcol = snmp.oid.parse("1.3.6.1.2.1.4.20.1.1")?
+    let ipinst = snmp.oid.parse("1.3.6.1.2.1.4.20.1.1.10.0.0.1")?
+    let ipidx = snmp.oid.index_arcs(ipcol, ipinst)?
+    assert ipidx.len() == 4
+    assert ipidx[0] == 10
+    assert ipidx[3] == 1
+    let child = snmp.oid.append_arc(ifdescr, 5)
+    assert snmp.oid.format(child, false) == "1.3.6.1.2.1.2.2.1.2.5"
+    let bad = try snmp.oid.suffix(inst, ifdescr)
+    assert bad is .Err(_)
+}
+
+test "Value accessors read string, int, u64, oid, ip, and MAC" {
+    assert (snmp.value.as_str(.OctetString(std.bytes.of_str("core-01"))) ?? "") == "core-01"
+    assert snmp.value.as_i64(.Integer(-3)) is .Some(-3)
+    assert snmp.value.as_u64(.Counter32(9)) is .Some(9)
+    assert snmp.value.as_u64(.Integer(-1)) is .None
+    let oid = snmp.oid.parse("1.3.6.1.2.1.1.2.0")?
+    let got = snmp.value.as_oid(.Oid(oid.clone())) ?? snmp.oid.Oid.from_arcs([1, 3])
+    assert snmp.oid.format(got, false) == "1.3.6.1.2.1.1.2.0"
+    let ip = snmp.value.as_ip(.IpAddress([10, 0, 0, 1])) ?? []
+    assert snmp.value.format_ip(ip) == "10.0.0.1"
+    let mac = snmp.value.as_mac(.OctetString([0, 17, 34, 51, 68, 85])) ?? ""
+    assert mac == "00:11:22:33:44:55"
+    let bytes = snmp.value.as_bytes(.OctetString([1, 2, 3])) ?? []
+    assert bytes.len() == 3
+}
+
+test "unified Config opens v2c and v3 clients" {
+    let target = std.sys.SocketAddr.localhost(161)
+    let v2 = Client.open(Config.v2c(target, "public"))?
+    assert v2.version == 1
+    assert v2.community == "public"
+    let v3 = Client.open(Config.v3(target, "v3noauth", .NoAuthNoPriv, .None, "", .None, "", ""))?
+    assert v3.version == 3
+    assert v3.user == "v3noauth"
+    let missing = try Client.open(Config.v3(target, "", .NoAuthNoPriv, .None, "", .None, "", ""))
+    assert missing is .Err(_)
+}
+
+test "library example: Config, get_many, walk, and table index extraction" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(snmp.mock.system_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let cfg = Config.v2c(std.sys.SocketAddr.localhost(161), "public")
+            let c = Client.open(cfg)?
+            let sysname = snmp.oid.parse("1.3.6.1.2.1.1.5.0")?
+            let sysdescr = snmp.oid.parse("1.3.6.1.2.1.1.1.0")?
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(sysname)
+            oids.push(sysdescr)
+            let many = get_many(mut c, oids)?
+            let one = get_one(mut c, snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)?
+            let root = snmp.tables.parse_root(snmp.tables.SYSTEM)?
+            let walked = walk(mut c, root)?
+            (many.len(), snmp.value.as_str(snmp.mock.clone_value(one.value)) ?? "", walked.varbinds.len())
+        }
+    }
+    Shared.release_mutex(move agent)
+    let triple = got?
+    assert triple.0 == 2
+    assert triple.1 == "core-01"
+    assert triple.2 == 7
+}

@@ -1,0 +1,223 @@
+namespace snmp.mock
+
+// In-process SNMP agent used by unit tests and the live UDP loopback suite.
+
+/// Answers one SNMPv2c or SNMPv3 request from `agent`.
+pub fn answer(mut agent: snmp.transport.Agent, request: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    if snmp.v3.is_v3(request) {
+        return answer_v3(mut agent, request)?
+    }
+    let msg = snmp.v2c.decode(request)?
+    let pdu = handle(mut agent, msg.pdu)?
+    let reply = snmp.v2c.Message { version: 1, community: msg.community, pdu: pdu }
+    snmp.v2c.encode(reply)?
+}
+
+priv fn answer_v3(mut agent: snmp.transport.Agent, request: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    let msg = snmp.v3.decode_unverified(request)?
+    agent.v3_time += 1
+    if msg.usm.engine_id.len() == 0 {
+        let report = snmp.v3.report_pdu(msg.scoped.pdu.request_id, snmp.v3.OID_UNKNOWN_ENGINE, 1)?
+        return encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, report)?
+    }
+    if agent.v3_not_in_time_once {
+        agent.v3_not_in_time_once = false
+        agent.v3_time += 5
+        let report = snmp.v3.report_pdu(msg.scoped.pdu.request_id, snmp.v3.OID_NOT_IN_TIME, 1)?
+        return encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, report)?
+    }
+    let pdu = handle(mut agent, msg.scoped.pdu)?
+    encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, pdu)?
+}
+
+priv fn encode_v3_reply(agent: snmp.transport.Agent, msg_id: i64, user: Vec<u8>, context_name: Vec<u8>, move pdu: snmp.pdu.Pdu) -> Vec<u8> fails { snmp.errors.Error } {
+    let out = snmp.v3.Outgoing {
+        msg_id: msg_id,
+        flags: 0,
+        engine_id: agent.v3_engine_id.clone(),
+        boots: agent.v3_boots,
+        time: agent.v3_time,
+        user: user.clone(),
+        context_engine_id: agent.v3_engine_id.clone(),
+        context_name: context_name.clone(),
+        pdu: pdu,
+        auth: .None,
+        auth_key: [],
+        priv_proto: .None,
+        priv_key: [],
+        salt: [],
+    }
+    snmp.v3.encode(out)?
+}
+
+priv fn handle(mut agent: snmp.transport.Agent, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu fails { snmp.errors.Error } {
+    let req_id = if agent.wrong_id { req.request_id + 1 } else { req.request_id }
+    if req.kind is .GetBulk && agent.reject_bulk {
+        return error_pdu(req_id, 5, 1, req.varbinds.clone())
+    }
+    if req.kind is .GetBulk && agent.too_big_over > 0 && req.error_index.to_u64() > agent.too_big_over {
+        return error_pdu(req_id, 1, 0, req.varbinds.clone())
+    }
+    if req.kind is .Get {
+        return get_response(agent, req_id, req.varbinds)
+    }
+    if req.kind is .GetNext {
+        return next_response(agent, req_id, req.varbinds, agent.non_monotonic)
+    }
+    if req.kind is .GetBulk {
+        return bulk_response(agent, req_id, req)
+    }
+    fail snmp.errors.decode("mock agent only answers GET, GETNEXT, and GETBULK")
+}
+
+priv fn error_pdu(request_id: i64, status: i64, index: i64, move varbinds: Vec<snmp.pdu.Varbind>) -> snmp.pdu.Pdu {
+    snmp.pdu.Pdu {
+        kind: .Response,
+        request_id: request_id,
+        error_status: status,
+        error_index: index,
+        varbinds: varbinds,
+    }
+}
+
+priv fn get_response(agent: snmp.transport.Agent, request_id: i64, reqs: Vec<snmp.pdu.Varbind>) -> snmp.pdu.Pdu {
+    let out: Vec<snmp.pdu.Varbind> = []
+    for vb in reqs {
+        out.push(lookup_get(agent, vb.oid))
+    }
+    snmp.pdu.Pdu { kind: .Response, request_id: request_id, error_status: 0, error_index: 0, varbinds: out }
+}
+
+priv fn next_response(agent: snmp.transport.Agent, request_id: i64, reqs: Vec<snmp.pdu.Varbind>, sticky: bool) -> snmp.pdu.Pdu {
+    let out: Vec<snmp.pdu.Varbind> = []
+    for vb in reqs {
+        out.push(lookup_next(agent, vb.oid, sticky))
+    }
+    snmp.pdu.Pdu { kind: .Response, request_id: request_id, error_status: 0, error_index: 0, varbinds: out }
+}
+
+priv fn bulk_response(agent: snmp.transport.Agent, request_id: i64, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu {
+    let non_rep = if req.error_status < 0 { 0 } else { req.error_status.to_u64() }
+    let max_rep = if req.error_index < 0 { 0 } else { req.error_index.to_u64() }
+    let out: Vec<snmp.pdu.Varbind> = []
+    let n = req.varbinds.len()
+    let nrep = if non_rep < n { non_rep } else { n }
+    for i in 0..nrep {
+        out.push(lookup_next(agent, req.varbinds[i].oid, agent.non_monotonic))
+    }
+    let cursors: Vec<snmp.oid.Oid> = []
+    for i in nrep..n {
+        cursors.push(req.varbinds[i].oid.clone())
+    }
+    for _rep in 0..max_rep {
+        for cursor in mut cursors {
+            let next = lookup_next(agent, cursor, agent.non_monotonic)
+            cursor = next.oid.clone()
+            out.push(next)
+        }
+    }
+    snmp.pdu.Pdu { kind: .Response, request_id: request_id, error_status: 0, error_index: 0, varbinds: out }
+}
+
+priv fn lookup_get(agent: snmp.transport.Agent, oid: snmp.oid.Oid) -> snmp.pdu.Varbind {
+    for vb in agent.mib {
+        if snmp.oid.cmp(vb.oid, oid) is .Equal {
+            return snmp.pdu.Varbind { oid: vb.oid.clone(), value: clone_value(vb.value) }
+        }
+    }
+    snmp.pdu.Varbind { oid: oid.clone(), value: .NoSuchObject }
+}
+
+priv fn lookup_next(agent: snmp.transport.Agent, oid: snmp.oid.Oid, sticky: bool) -> snmp.pdu.Varbind {
+    if sticky && agent.mib.len() > 0 {
+        let first = agent.mib[0]
+        return snmp.pdu.Varbind { oid: first.oid.clone(), value: clone_value(first.value) }
+    }
+    for vb in agent.mib {
+        if snmp.oid.less(oid, vb.oid) {
+            return snmp.pdu.Varbind { oid: vb.oid.clone(), value: clone_value(vb.value) }
+        }
+    }
+    snmp.pdu.Varbind { oid: oid.clone(), value: .EndOfMibView }
+}
+
+/// Deep-enough clone of an SNMP value.
+pub fn clone_value(v: snmp.value.Value) -> snmp.value.Value {
+    match v {
+        .Integer(n) => .Integer(n),
+        .OctetString(bytes) => .OctetString(bytes.clone()),
+        .Null => .Null,
+        .Oid(oid) => .Oid(oid.clone()),
+        .IpAddress(octets) => .IpAddress(octets.clone()),
+        .Counter32(n) => .Counter32(n),
+        .Gauge32(n) => .Gauge32(n),
+        .TimeTicks(n) => .TimeTicks(n),
+        .Opaque(bytes) => .Opaque(bytes.clone()),
+        .Counter64(n) => .Counter64(n),
+        .NoSuchObject => .NoSuchObject,
+        .NoSuchInstance => .NoSuchInstance,
+        .EndOfMibView => .EndOfMibView,
+    }
+}
+
+/// A small `system` MIB used by walk demos and tests.
+pub fn system_mib() -> Vec<snmp.pdu.Varbind> {
+    let mib: Vec<snmp.pdu.Varbind> = []
+    mib.push(vb([1, 3, 6, 1, 2, 1, 1, 1, 0], .OctetString(std.bytes.of_str("MockOS 1.0"))))
+    mib.push(vb([1, 3, 6, 1, 2, 1, 1, 2, 0], .Oid(snmp.oid.Oid.from_arcs([1, 3, 6, 1, 4, 1, 8072, 3, 2, 10]))))
+    mib.push(vb([1, 3, 6, 1, 2, 1, 1, 3, 0], .TimeTicks(123456)))
+    mib.push(vb([1, 3, 6, 1, 2, 1, 1, 4, 0], .OctetString(std.bytes.of_str("lab admin"))))
+    mib.push(vb([1, 3, 6, 1, 2, 1, 1, 5, 0], .OctetString(std.bytes.of_str("core-01"))))
+    mib.push(vb([1, 3, 6, 1, 2, 1, 1, 6, 0], .OctetString(std.bytes.of_str("rack 4"))))
+    mib.push(vb([1, 3, 6, 1, 2, 1, 1, 7, 0], .Integer(72)))
+    mib
+}
+
+priv fn vb(move arcs: Vec<u32>, move value: snmp.value.Value) -> snmp.pdu.Varbind {
+    snmp.pdu.Varbind { oid: snmp.oid.Oid.from_arcs(move arcs), value: value }
+}
+
+/// Serves SNMP on an already-bound UDP socket until `max_requests` have been answered
+/// or `idle_timeout_ns` passes with no datagram.
+pub fn serve_udp(raw: i32, move mib: Vec<snmp.pdu.Varbind>, max_requests: u64, drop_first: u64, idle_timeout_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let agent = snmp.transport.Agent.from_mib(move mib)
+    agent.drop_left = drop_first
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
+    let registered = try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    let served: u64 = 0
+    while served < max_requests {
+        let n = try { std.sys.Poll.wait(mut poll, mut ready, .Some(idle_timeout_ns))? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            break
+        }
+        let inbox = std.bytes.Bytes.with_capacity(65535)
+        let info = try { std.sys.Net.recv_from(fd, mut inbox, 65535)? } catch { std.sys.IoError { .. } => break }
+        if agent.drop_left > 0 {
+            agent.drop_left -= 1
+            continue
+        }
+        let answered = try answer(mut agent, inbox)
+        let reply = match answered {
+            .Ok(bytes) => bytes,
+            .Err(_) => [],
+        }
+        if reply.len() > 0 {
+            let _ = try { std.sys.Net.send_to(fd, info.addr, reply)? } catch { std.sys.IoError { .. } => 0 }
+        }
+        served += 1
+        continue
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+}

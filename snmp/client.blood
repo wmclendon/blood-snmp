@@ -1,0 +1,634 @@
+namespace snmp.client
+
+// SNMP client: unified v2c/v3 config, GET, GETNEXT, GETBULK, and walk.
+
+/// Per-client timeouts, retries, and walk policy.
+@derive(Copy)
+pub struct Options {
+    pub timeout_ms: u64 = 2000,
+    pub retries: u64 = 2,
+    pub use_bulk: bool = true,
+    pub max_rep: u64 = 25,
+    pub max_results: u64 = 10000,
+}
+
+/// Result of a finished walk, including how many requests were sent.
+pub struct Walk {
+    pub varbinds: Vec<snmp.pdu.Varbind>,
+    pub requests: u64,
+}
+
+/// SNMP protocol version selected by a unified `Config`.
+@derive(Copy, Eq, Show)
+pub enum Version {
+    /// SNMPv2c community-based access.
+    V2c
+    /// SNMPv3 User-based Security Model.
+    V3
+}
+
+/// Unified SNMPv2c / SNMPv3 client configuration for callers such as `bloodline`.
+pub struct Config {
+    pub target: std.sys.SocketAddr,
+    pub version: Version,
+    pub community: str,
+    pub user: str,
+    pub level: snmp.usm.Level,
+    pub auth_proto: snmp.usm.AuthProto,
+    pub auth_pass: str,
+    pub priv_proto: snmp.usm.PrivProto,
+    pub priv_pass: str,
+    pub context: str,
+    pub options: Options,
+}
+
+/// SNMP client bound to one target. SNMPv2c uses `community`; SNMPv3 uses USM fields.
+pub struct Client {
+    pub target: std.sys.SocketAddr,
+    pub community: str,
+    pub options: Options,
+    pub next_id: i64,
+    pub requests: u64,
+    pub version: i64,
+    pub user: str,
+    pub level: snmp.usm.Level,
+    pub auth_proto: snmp.usm.AuthProto,
+    pub auth_pass: str,
+    pub priv_proto: snmp.usm.PrivProto,
+    pub priv_pass: str,
+    pub context: str,
+    pub engine_id: Vec<u8>,
+    pub engine_boots: i64,
+    pub engine_time: i64,
+    pub auth_key: Vec<u8>,
+    pub priv_key: Vec<u8>,
+    pub next_msg_id: i64,
+    pub salt_counter: u64,
+}
+
+/// Default options matching `bsnmpwalk`.
+pub fn Options.default() -> Options {
+    Options { timeout_ms: 2000, retries: 2, use_bulk: true, max_rep: 25, max_results: 10000 }
+}
+
+/// Builds an SNMPv2c client. Request ids start at 1.
+pub fn Client.new(target: std.sys.SocketAddr, community: str, options: Options) -> Client {
+    Client {
+        target: target,
+        community: community.clone(),
+        options: options,
+        next_id: 1,
+        requests: 0,
+        version: 1,
+        user: "",
+        level: .NoAuthNoPriv,
+        auth_proto: .None,
+        auth_pass: "",
+        priv_proto: .None,
+        priv_pass: "",
+        context: "",
+        engine_id: [],
+        engine_boots: 0,
+        engine_time: 0,
+        auth_key: [],
+        priv_key: [],
+        next_msg_id: 1,
+        salt_counter: 1,
+    }
+}
+
+/// SNMPv2c config with default timeouts and walk policy.
+pub fn Config.v2c(target: std.sys.SocketAddr, community: str) -> Config {
+    Config {
+        target: target,
+        version: .V2c,
+        community: community.clone(),
+        user: "",
+        level: .NoAuthNoPriv,
+        auth_proto: .None,
+        auth_pass: "",
+        priv_proto: .None,
+        priv_pass: "",
+        context: "",
+        options: Options.default(),
+    }
+}
+
+/// SNMPv3 config. Empty auth/priv fields are valid for `noAuthNoPriv`.
+pub fn Config.v3(target: std.sys.SocketAddr, user: str, level: snmp.usm.Level, auth_proto: snmp.usm.AuthProto, auth_pass: str, priv_proto: snmp.usm.PrivProto, priv_pass: str, context: str) -> Config {
+    Config {
+        target: target,
+        version: .V3,
+        community: "",
+        user: user.clone(),
+        level: level,
+        auth_proto: auth_proto,
+        auth_pass: auth_pass.clone(),
+        priv_proto: priv_proto,
+        priv_pass: priv_pass.clone(),
+        context: context.clone(),
+        options: Options.default(),
+    }
+}
+
+/// Builds a client from a unified v2c or v3 config.
+pub fn Client.open(cfg: Config) -> Client fails { snmp.errors.Error } {
+    if cfg.version is .V2c {
+        let c = Client.new(cfg.target, cfg.community, cfg.options)
+        return c
+    }
+    if cfg.user.len() == 0 {
+        fail snmp.errors.auth("SNMPv3 requires a user name")
+    }
+    if snmp.usm.Level.needs_auth(cfg.level) && cfg.auth_pass.len() == 0 {
+        fail snmp.errors.auth("SNMPv3 auth level requires an auth passphrase")
+    }
+    if snmp.usm.Level.needs_priv(cfg.level) && cfg.priv_pass.len() == 0 {
+        fail snmp.errors.priv_fail("SNMPv3 authPriv requires a privacy passphrase")
+    }
+    let c = Client.v3(cfg.target, cfg.user, cfg.level, cfg.auth_proto, cfg.auth_pass, cfg.priv_proto, cfg.priv_pass, cfg.context, cfg.options)
+    c
+}
+
+/// Builds an SNMPv3 USM client. Engine discovery runs on the first request.
+pub fn Client.v3(target: std.sys.SocketAddr, user: str, level: snmp.usm.Level, auth_proto: snmp.usm.AuthProto, auth_pass: str, priv_proto: snmp.usm.PrivProto, priv_pass: str, context: str, options: Options) -> Client {
+    let auth = if snmp.usm.Level.needs_auth(level) { auth_proto } else { snmp.usm.AuthProto.None }
+    let privp = if snmp.usm.Level.needs_priv(level) { priv_proto } else { snmp.usm.PrivProto.None }
+    Client {
+        target: target,
+        community: "",
+        options: options,
+        next_id: 1,
+        requests: 0,
+        version: 3,
+        user: user.clone(),
+        level: level,
+        auth_proto: auth,
+        auth_pass: auth_pass.clone(),
+        priv_proto: privp,
+        priv_pass: priv_pass.clone(),
+        context: context.clone(),
+        engine_id: [],
+        engine_boots: 0,
+        engine_time: 0,
+        auth_key: [],
+        priv_key: [],
+        next_msg_id: 1,
+        salt_counter: 1,
+    }
+}
+
+/// GET of one or more OIDs.
+pub fn get(mut c: Client, oids: Vec<snmp.oid.Oid>) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let pdu = snmp.pdu.request(.Get, take_id(mut c), oids, 0, 0)
+    let resp = exchange_pdu(mut c, pdu)?
+    finish_response(move resp)?
+}
+
+/// GET of one or more OIDs. Alias of `get` for multi-OID callers.
+pub fn get_many(mut c: Client, oids: Vec<snmp.oid.Oid>) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    get(mut c, oids)?
+}
+
+/// GET of a single OID. Fails when the agent returns no varbind.
+pub fn get_one(mut c: Client, move oid: snmp.oid.Oid) -> snmp.pdu.Varbind needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let oids: Vec<snmp.oid.Oid> = []
+    oids.push(move oid)
+    let vbs = get(mut c, oids)?
+    if vbs.len() == 0 {
+        fail snmp.errors.decode("GET returned no varbinds")
+    }
+    let first = vbs[0]
+    snmp.pdu.Varbind { oid: first.oid.clone(), value: snmp.mock.clone_value(first.value) }
+}
+
+/// GETNEXT of one or more OIDs.
+pub fn get_next(mut c: Client, oids: Vec<snmp.oid.Oid>) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let pdu = snmp.pdu.request(.GetNext, take_id(mut c), oids, 0, 0)
+    let resp = exchange_pdu(mut c, pdu)?
+    finish_response(move resp)?
+}
+
+/// GETBULK. `non_repeaters` and `max_repetitions` occupy the error-status/index fields.
+pub fn get_bulk(mut c: Client, oids: Vec<snmp.oid.Oid>, non_repeaters: u64, max_repetitions: u64) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let pdu = snmp.pdu.request(.GetBulk, take_id(mut c), oids, non_repeaters.to_i64(), max_repetitions.to_i64())
+    let resp = exchange_pdu(mut c, pdu)?
+    if resp.error_status != 0 {
+        fail snmp.errors.Error.Snmp { status: snmp.pdu.status_name(resp.error_status), code: resp.error_status, index: resp.error_index.to_u64() }
+    }
+    resp.varbinds
+}
+
+/// Walks `root` and returns varbinds under that subtree.
+///
+/// Uses GETBULK by default. On `tooBig`, retries with a smaller max-repetitions.
+/// If the agent errors on GETBULK, falls back to GETNEXT. Every returned OID
+/// must be strictly greater than the previous one; otherwise the walk stops
+/// with `WalkLoop`. The walk ends when an OID leaves the subtree, on
+/// `EndOfMibView`, or when a response is empty.
+pub fn walk(mut c: Client, root: snmp.oid.Oid) -> Walk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let started = c.requests
+    let out: Vec<snmp.pdu.Varbind> = []
+    let cursor = root.clone()
+    let prev: Option<snmp.oid.Oid> = .None
+    let bulk = c.options.use_bulk
+    let max_rep = if c.options.max_rep == 0 { 1 } else { c.options.max_rep }
+    loop {
+        if out.len() >= c.options.max_results {
+            fail snmp.errors.Error.TooManyResults(c.options.max_results)
+        }
+        let batch = if bulk {
+            fetch_bulk(mut c, cursor, max_rep)?
+        } else {
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(cursor.clone())
+            get_next(mut c, oids)?
+        }
+        if batch.len() == 0 {
+            break
+        }
+        let stop = for vb in batch {
+            if vb.value is .EndOfMibView {
+                break true
+            }
+            if !snmp.oid.is_prefix_of(root, vb.oid) {
+                break true
+            }
+            if prev is .Some(p) {
+                if !snmp.oid.less(p, vb.oid) {
+                    fail snmp.errors.Error.WalkLoop { previous: snmp.oid.format(p, true), next: snmp.oid.format(vb.oid, true) }
+                }
+            }
+            prev = .Some(vb.oid.clone())
+            cursor = vb.oid.clone()
+            out.push(snmp.pdu.Varbind { oid: vb.oid.clone(), value: snmp.mock.clone_value(vb.value) })
+            if out.len() >= c.options.max_results {
+                fail snmp.errors.Error.TooManyResults(c.options.max_results)
+            }
+        } else {
+            false
+        }
+        if stop {
+            break
+        }
+        continue
+    }
+    Walk { varbinds: out, requests: c.requests - started }
+}
+
+priv fn fetch_bulk(mut c: Client, cursor: snmp.oid.Oid, start_rep: u64) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let max_rep = start_rep
+    loop {
+        let oids: Vec<snmp.oid.Oid> = []
+        oids.push(cursor.clone())
+        let pdu = snmp.pdu.request(.GetBulk, take_id(mut c), oids, 0, max_rep.to_i64())
+        let resp = exchange_pdu(mut c, pdu)?
+        if resp.error_status == 1 {
+            if max_rep <= 1 {
+                let next_oids: Vec<snmp.oid.Oid> = []
+                next_oids.push(cursor.clone())
+                return get_next(mut c, next_oids)?
+            }
+            max_rep = max_rep / 2
+            if max_rep == 0 {
+                max_rep = 1
+            }
+            continue
+        }
+        if resp.error_status != 0 {
+            let next_oids: Vec<snmp.oid.Oid> = []
+            next_oids.push(cursor.clone())
+            return get_next(mut c, next_oids)?
+        }
+        break resp.varbinds
+    }
+}
+
+priv fn take_id(mut c: Client) -> i64 {
+    let id = c.next_id
+    c.next_id += 1
+    if c.next_id <= 0 {
+        c.next_id = 1
+    }
+    id
+}
+
+priv fn take_msg_id(mut c: Client) -> i64 {
+    let id = c.next_msg_id
+    c.next_msg_id += 1
+    if c.next_msg_id <= 0 {
+        c.next_msg_id = 1
+    }
+    id
+}
+
+priv fn finish_response(move resp: snmp.pdu.Pdu) -> Vec<snmp.pdu.Varbind> fails { snmp.errors.Error } {
+    if resp.error_status != 0 {
+        fail snmp.errors.Error.Snmp { status: snmp.pdu.status_name(resp.error_status), code: resp.error_status, index: resp.error_index.to_u64() }
+    }
+    resp.varbinds
+}
+
+priv fn exchange_pdu(mut c: Client, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    if c.version == 3 {
+        return exchange_v3(mut c, req)?
+    }
+    exchange_v2c(mut c, req)?
+}
+
+priv fn exchange_v2c(mut c: Client, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let msg = snmp.v2c.request(c.community, req.clone())
+    let bytes = snmp.v2c.encode(msg)?
+    let timeout_ns = c.options.timeout_ms * 1000000
+    let attempts = c.options.retries + 1
+    let last_mismatch = false
+    let expected = req.request_id
+    for _i in 0..attempts {
+        c.requests += 1
+        let reply = snmp.transport.Transport.exchange(c.target, bytes, timeout_ns)?
+        if reply is .None {
+            continue
+        }
+        let packet = reply.unwrap_or([])
+        let decoded: Option<snmp.v2c.Message> = try {
+            Option.Some(snmp.v2c.decode(packet)?)
+        } catch {
+            err => {
+                if err is .UnsupportedVersion(_) {
+                    fail err
+                }
+                Option.None
+            },
+        }
+        if decoded is .None {
+            continue
+        }
+        let msg_in = decoded.unwrap_or(snmp.v2c.Message { version: 0, community: [], pdu: snmp.pdu.request(.Get, 0, [], 0, 0) })
+        if !snmp.v2c.community_matches(c.community, msg_in.community) {
+            fail snmp.errors.Error.Community
+        }
+        if !(msg_in.pdu.kind is .Response) {
+            fail snmp.errors.Error.NotResponse
+        }
+        if msg_in.pdu.request_id != expected {
+            last_mismatch = true
+            continue
+        }
+        return msg_in.pdu
+    }
+    if last_mismatch {
+        fail snmp.errors.Error.RequestId { expected: expected, got: expected + 1 }
+    }
+    fail snmp.errors.Error.Timeout { attempts: attempts, target: std.sys.SocketAddr.text(c.target) }
+}
+
+priv fn exchange_v3(mut c: Client, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    discover(mut c)?
+    let timeout_ns = c.options.timeout_ms * 1000000
+    let attempts = c.options.retries + 1
+    let last_mismatch = false
+    let expected = req.request_id
+    let resyncs: u64 = 0
+    loop {
+        let msg_id = take_msg_id(mut c)
+        let bytes = encode_request(mut c, msg_id, req.clone())?
+        let outcome = send_v3(mut c, bytes, timeout_ns, attempts, expected, msg_id)?
+        if outcome.kind is .ResponsePdu {
+            return outcome.pdu
+        }
+        if outcome.kind is .Mismatch {
+            last_mismatch = true
+            break
+        }
+        if outcome.kind is .Timeout {
+            break
+        }
+        if outcome.kind is .Resync {
+            resyncs += 1
+            if resyncs > 2 {
+                fail snmp.errors.auth("SNMPv3 time synchronization failed")
+            }
+            continue
+        }
+        fail snmp.errors.auth("unexpected SNMPv3 exchange result")
+    }
+    if last_mismatch {
+        fail snmp.errors.Error.RequestId { expected: expected, got: expected + 1 }
+    }
+    fail snmp.errors.Error.Timeout { attempts: attempts, target: std.sys.SocketAddr.text(c.target) }
+}
+
+@derive(Copy, Eq)
+priv enum OutcomeKind {
+    ResponsePdu
+    Resync
+    Timeout
+    Mismatch
+}
+
+priv struct Outcome {
+    kind: OutcomeKind,
+    pdu: snmp.pdu.Pdu,
+}
+
+priv fn discover(mut c: Client) -> () needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    if c.engine_id.len() > 0 {
+        return
+    }
+    let timeout_ns = c.options.timeout_ms * 1000000
+    let attempts = c.options.retries + 1
+    let req_id = take_id(mut c)
+    let msg_id = take_msg_id(mut c)
+    let empty_oids: Vec<snmp.oid.Oid> = []
+    let probe = snmp.pdu.request(.Get, req_id, empty_oids, 0, 0)
+    let out = snmp.v3.Outgoing {
+        msg_id: msg_id,
+        flags: snmp.v3.FLAG_REPORTABLE,
+        engine_id: [],
+        boots: 0,
+        time: 0,
+        user: std.bytes.of_str(c.user),
+        context_engine_id: [],
+        context_name: std.bytes.of_str(c.context),
+        pdu: probe,
+        auth: .None,
+        auth_key: [],
+        priv_proto: .None,
+        priv_key: [],
+        salt: [],
+    }
+    let bytes = snmp.v3.encode(out)?
+    for _i in 0..attempts {
+        c.requests += 1
+        let reply = snmp.transport.Transport.exchange(c.target, bytes, timeout_ns)?
+        if reply is .None {
+            continue
+        }
+        let packet = reply.unwrap_or([])
+        let decoded = try snmp.v3.decode_unverified(packet)
+        if decoded is .Err(_) {
+            continue
+        }
+        let msg = decoded.unwrap_or(empty_message())
+        if msg.usm.engine_id.len() == 0 {
+            continue
+        }
+        apply_engine(mut c, msg.usm.engine_id, msg.usm.boots, msg.usm.time)?
+        return
+    }
+    fail snmp.errors.Error.Timeout { attempts: attempts, target: std.sys.SocketAddr.text(c.target) }
+}
+
+priv fn apply_engine(mut c: Client, engine_id: Vec<u8>, boots: i64, time: i64) -> () fails { snmp.errors.Error } {
+    c.engine_id = engine_id.clone()
+    c.engine_boots = boots
+    c.engine_time = time
+    if snmp.usm.Level.needs_auth(c.level) {
+        if c.auth_proto is .None {
+            fail snmp.errors.auth("authNoPriv/authPriv requires an authentication protocol")
+        }
+        c.auth_key = snmp.usm.localized_key(c.auth_proto, c.auth_pass, c.engine_id)?
+    }
+    if snmp.usm.Level.needs_priv(c.level) {
+        if c.priv_proto is .None {
+            fail snmp.errors.priv_fail("authPriv requires a privacy protocol")
+        }
+        let localized = snmp.usm.localized_key(c.auth_proto, c.priv_pass, c.engine_id)?
+        c.priv_key = localized
+    }
+}
+
+priv fn encode_request(mut c: Client, msg_id: i64, move pdu: snmp.pdu.Pdu) -> Vec<u8> fails { snmp.errors.Error } {
+    let salt = if snmp.usm.Level.needs_priv(c.level) { next_salt(mut c) } else { [] }
+    let flags = snmp.v3.request_flags(c.level)
+    let context_engine = c.engine_id.clone()
+    let out = snmp.v3.Outgoing {
+        msg_id: msg_id,
+        flags: flags,
+        engine_id: c.engine_id.clone(),
+        boots: c.engine_boots,
+        time: c.engine_time,
+        user: std.bytes.of_str(c.user),
+        context_engine_id: context_engine,
+        context_name: std.bytes.of_str(c.context),
+        pdu: pdu,
+        auth: c.auth_proto,
+        auth_key: c.auth_key.clone(),
+        priv_proto: c.priv_proto,
+        priv_key: c.priv_key.clone(),
+        salt: salt,
+    }
+    snmp.v3.encode(out)?
+}
+
+priv fn send_v3(mut c: Client, bytes: Vec<u8>, timeout_ns: u64, attempts: u64, expected_id: i64, expected_msg: i64) -> Outcome needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let last_mismatch = false
+    for _i in 0..attempts {
+        c.requests += 1
+        let reply = snmp.transport.Transport.exchange(c.target, bytes, timeout_ns)?
+        if reply is .None {
+            continue
+        }
+        let packet = reply.unwrap_or([])
+        let decoded = try decode_incoming(c, packet)
+        if decoded is .Err(err) {
+            if err is .Auth(_) | .Priv(_) {
+                fail err.clone()
+            }
+            continue
+        }
+        let msg = decoded.unwrap_or(empty_message())
+        if msg.header.msg_id != expected_msg {
+            last_mismatch = true
+            continue
+        }
+        if msg.usm.engine_id.len() > 0 {
+            c.engine_boots = msg.usm.boots
+            c.engine_time = msg.usm.time
+        }
+        if msg.scoped.pdu.kind is .Report {
+            let kind = snmp.v3.report_kind(msg.scoped.pdu)
+            if kind is .UnknownEngine | .NotInTime {
+                if msg.usm.engine_id.len() > 0 {
+                    apply_engine(mut c, msg.usm.engine_id.clone(), msg.usm.boots, msg.usm.time)?
+                }
+                return Outcome { kind: .Resync, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
+            }
+            if kind is .WrongDigest {
+                fail snmp.errors.auth("USM authentication failed (wrong digest)")
+            }
+            if kind is .UnknownUser {
+                fail snmp.errors.auth("USM unknown user name")
+            }
+            if kind is .UnsupportedSec {
+                fail snmp.errors.auth("USM unsupported security level")
+            }
+            if kind is .DecryptError {
+                fail snmp.errors.priv_fail("USM decryption error")
+            }
+            fail snmp.errors.auth("unexpected SNMPv3 Report PDU")
+        }
+        if !(msg.scoped.pdu.kind is .Response) {
+            fail snmp.errors.Error.NotResponse
+        }
+        if msg.scoped.pdu.request_id != expected_id {
+            last_mismatch = true
+            continue
+        }
+        return Outcome { kind: .ResponsePdu, pdu: msg.scoped.pdu }
+    }
+    if last_mismatch {
+        return Outcome { kind: .Mismatch, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
+    }
+    Outcome { kind: .Timeout, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
+}
+
+priv fn decode_incoming(c: Client, packet: [u8]) -> snmp.v3.Message fails { snmp.errors.Error } {
+    let auth_on = snmp.usm.Level.needs_auth(c.level)
+    let priv_on = snmp.usm.Level.needs_priv(c.level)
+    // Reports such as unknownEngineIDs may arrive without auth even for auth users.
+    let peek = try snmp.v3.decode_unverified(packet)
+    if peek is .Ok(raw) {
+        if (raw.header.flags & snmp.v3.FLAG_AUTH) == 0 && (raw.header.flags & snmp.v3.FLAG_PRIV) == 0 {
+            return raw
+        }
+    }
+    let auth_key = if auth_on { c.auth_key.clone() } else { [] }
+    let priv_key = if priv_on { c.priv_key.clone() } else { [] }
+    snmp.v3.decode(packet, c.auth_proto, auth_key, priv_key)?
+}
+
+priv fn next_salt(mut c: Client) -> Vec<u8> {
+    let n = c.salt_counter
+    c.salt_counter += 1
+    let out: Vec<u8> = []
+    out.push(((n >> 56) & 255).to_u8())
+    out.push(((n >> 48) & 255).to_u8())
+    out.push(((n >> 40) & 255).to_u8())
+    out.push(((n >> 32) & 255).to_u8())
+    out.push(((n >> 24) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    out
+}
+
+priv fn empty_message() -> snmp.v3.Message {
+    snmp.v3.Message {
+        header: snmp.v3.Header { msg_id: 0, max_size: 0, flags: 0, security_model: 3 },
+        usm: snmp.v3.Usm {
+            engine_id: [],
+            boots: 0,
+            time: 0,
+            user: [],
+            auth_params: [],
+            priv_params: [],
+        },
+        scoped: snmp.v3.Scoped {
+            context_engine_id: [],
+            context_name: [],
+            pdu: snmp.pdu.request(.Get, 0, [], 0, 0),
+        },
+        scoped_bytes: [],
+    }
+}

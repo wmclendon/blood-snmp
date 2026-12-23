@@ -1,0 +1,210 @@
+namespace snmp.usm
+
+// SNMPv3 USM: security levels, password-to-key, localization, and HMAC tags.
+
+/// USM authentication protocol.
+@derive(Copy, Eq, Show)
+pub enum AuthProto {
+    None
+    Md5
+    Sha1
+    Sha256
+}
+
+/// USM privacy protocol.
+@derive(Copy, Eq, Show)
+pub enum PrivProto {
+    None
+    Aes128
+}
+
+/// SNMPv3 security level.
+@derive(Copy, Eq, Show)
+pub enum Level {
+    NoAuthNoPriv
+    AuthNoPriv
+    AuthPriv
+}
+
+/// True when the level authenticates messages.
+pub fn Level.needs_auth(level: Level) -> bool {
+    level is .AuthNoPriv | .AuthPriv
+}
+
+/// True when the level encrypts ScopedPDUs.
+pub fn Level.needs_priv(level: Level) -> bool {
+    level is .AuthPriv
+}
+
+/// Truncated HMAC length for `proto`.
+pub fn mac_len(proto: AuthProto) -> u64 {
+    match proto {
+        .None => 0,
+        .Md5 => 12,
+        .Sha1 => 12,
+        .Sha256 => 24,
+    }
+}
+
+/// Digest length of the hash used by `proto`.
+pub fn digest_len(proto: AuthProto) -> u64 {
+    match proto {
+        .None => 0,
+        .Md5 => 16,
+        .Sha1 => 20,
+        .Sha256 => 32,
+    }
+}
+
+/// RFC 3414 / RFC 7860 password-to-key: hash 1 MiB of repeated password bytes.
+pub fn password_to_key(proto: AuthProto, password: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    if proto is .None {
+        fail snmp.errors.auth("password-to-key needs an authentication protocol")
+    }
+    if password.len() == 0 {
+        fail snmp.errors.auth("USM password is empty")
+    }
+    let buf = std.bytes.Bytes.with_capacity(1048576)
+    let i: u64 = 0
+    while i < 1048576 {
+        buf.push_byte(password[i % password.len()])
+        i += 1
+        continue
+    }
+    hash_bytes(proto, buf)?
+}
+
+/// Localizes `ku` with `engine_id`: hash(ku || engineID || ku).
+pub fn localize(proto: AuthProto, ku: [u8], engine_id: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    if proto is .None {
+        fail snmp.errors.auth("key localization needs an authentication protocol")
+    }
+    if engine_id.len() == 0 {
+        fail snmp.errors.auth("engine ID is empty")
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(ku)
+    buf.push_bytes(engine_id)
+    buf.push_bytes(ku)
+    hash_bytes(proto, buf)?
+}
+
+/// Password-to-key followed by engine localization.
+pub fn localized_key(proto: AuthProto, password: str, engine_id: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    let ku = password_to_key(proto, std.bytes.of_str(password))?
+    localize(proto, ku, engine_id)?
+}
+
+/// First 16 bytes of a localized privacy key, as required by AES-128.
+pub fn aes_key(localized_priv: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    if localized_priv.len() < 16 {
+        fail snmp.errors.priv_fail("localized privacy key is shorter than 16 bytes")
+    }
+    let out: Vec<u8> = []
+    for i in 0..16 {
+        out.push(localized_priv[i])
+    }
+    out
+}
+
+/// HMAC over `message`, truncated to the USM MAC length.
+pub fn auth_tag(proto: AuthProto, key: [u8], message: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    let full = hmac(proto, key, message)?
+    let n = mac_len(proto)
+    if full.len() < n {
+        fail snmp.errors.auth("HMAC output shorter than truncated MAC")
+    }
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push(full[i])
+    }
+    out
+}
+
+/// Constant-time compare of a truncated MAC.
+pub fn verify_tag(proto: AuthProto, key: [u8], message: [u8], tag: [u8]) -> bool fails { snmp.errors.Error } {
+    let expect = auth_tag(proto, key, message)?
+    if expect.len() != tag.len() {
+        return false
+    }
+    std.crypto.ct_eq(expect, tag)
+}
+
+/// HMAC-MD5 built from `std.crypto.md5` (Blood 0.0.19 has no public HMAC-MD5).
+pub fn hmac_md5(key: [u8], data: [u8]) -> Vec<u8> {
+    let block: u64 = 64
+    let prepared = if key.len() > block {
+        digest_to_vec(std.crypto.md5(key))
+    } else {
+        clone_bytes(key)
+    }
+    let ipad: Vec<u8> = []
+    let opad: Vec<u8> = []
+    for i in 0..block {
+        let kb = if i < prepared.len() { prepared[i] } else { 0 }
+        ipad.push(kb ^ 54)
+        opad.push(kb ^ 92)
+    }
+    let inner = std.bytes.Bytes.new()
+    inner.push_bytes(ipad)
+    inner.push_bytes(data)
+    let inner_hash = std.crypto.md5(inner)
+    let outer = std.bytes.Bytes.new()
+    outer.push_bytes(opad)
+    outer.push_bytes(digest16(inner_hash))
+    digest_to_vec(std.crypto.md5(outer))
+}
+
+priv fn hmac(proto: AuthProto, key: [u8], message: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    match proto {
+        .None => fail snmp.errors.auth("HMAC needs an authentication protocol"),
+        .Md5 => hmac_md5(key, message),
+        .Sha1 => digest20(std.crypto.hmac_sha1(key, message)),
+        .Sha256 => digest32(std.crypto.hmac_sha256(key, message)),
+    }
+}
+
+priv fn hash_bytes(proto: AuthProto, data: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    match proto {
+        .None => fail snmp.errors.auth("hash needs an authentication protocol"),
+        .Md5 => digest_to_vec(std.crypto.md5(data)),
+        .Sha1 => digest20(std.crypto.sha1(data)),
+        .Sha256 => digest32(std.crypto.sha256(data)),
+    }
+}
+
+priv fn digest_to_vec(d: [u8; 16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in d {
+        out.push(b)
+    }
+    out
+}
+
+priv fn digest16(d: [u8; 16]) -> Vec<u8> {
+    digest_to_vec(d)
+}
+
+priv fn digest20(d: [u8; 20]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in d {
+        out.push(b)
+    }
+    out
+}
+
+priv fn digest32(d: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in d {
+        out.push(b)
+    }
+    out
+}
+
+priv fn clone_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data {
+        out.push(b)
+    }
+    out
+}

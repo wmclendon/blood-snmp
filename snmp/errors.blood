@@ -1,0 +1,56 @@
+namespace snmp.errors
+
+// Typed failures returned by the SNMP library. Callers match on these variants.
+
+/// Recoverable failures from OID parsing, BER, SNMP framing, USM, transport, and walks.
+@derive(Eq, Show)
+pub enum Error {
+    /// Dotted OID text was empty, malformed, or out of range.
+    BadOid { text: str }
+    /// BER or SNMP bytes were truncated, mistyped, or otherwise illegal.
+    Decode { detail: str }
+    /// Hostname resolution failed.
+    Dns { host: str }
+    /// Socket, poll, or other network I/O failed.
+    Network { detail: str }
+    /// No matching response arrived after the configured attempts.
+    Timeout { attempts: u64, target: str }
+    /// The agent answered with a non-zero SNMP error-status.
+    Snmp { status: str, code: i64, index: u64 }
+    /// A response request-id did not match the outstanding request.
+    RequestId { expected: i64, got: i64 }
+    /// The peer spoke a version other than the one requested.
+    UnsupportedVersion { version: i64 }
+    /// A walk response OID was not strictly greater than the previous OID.
+    WalkLoop { previous: str, next: str }
+    /// A walk hit the configured `max_results` safety cap.
+    TooManyResults { max: u64 }
+    /// The response community string did not match the request.
+    Community
+    /// The datagram was not a Response PDU.
+    NotResponse
+    /// SNMPv3 authentication, discovery, or USM Report failure.
+    Auth { detail: str }
+    /// SNMPv3 privacy / decryption failure.
+    Priv { detail: str }
+}
+
+/// Builds a decode error with `detail`.
+pub fn decode(detail: str) -> Error {
+    .Decode(detail.clone())
+}
+
+/// Builds a network error with `detail`.
+pub fn network(detail: str) -> Error {
+    .Network(detail.clone())
+}
+
+/// Builds an authentication / USM error with `detail`.
+pub fn auth(detail: str) -> Error {
+    .Auth(detail.clone())
+}
+
+/// Builds a privacy error with `detail`.
+pub fn priv_fail(detail: str) -> Error {
+    .Priv(detail.clone())
+}

@@ -1,0 +1,78 @@
+namespace snmp.v2c
+
+// SNMPv2c message framing: version, community, and PDU.
+
+/// SNMPv2c version number on the wire.
+pub const VERSION: i64 = 1
+
+/// A complete SNMPv2c message.
+pub struct Message {
+    pub version: i64,
+    pub community: Vec<u8>,
+    pub pdu: snmp.pdu.Pdu,
+}
+
+/// Encodes a v2c message.
+pub fn encode(msg: Message) -> Vec<u8> fails { snmp.errors.Error } {
+    let body = std.bytes.Bytes.new()
+    snmp.ber.encode_integer(mut body, msg.version)?
+    snmp.ber.encode_octet_string(mut body, msg.community)?
+    snmp.pdu.encode(mut body, msg.pdu)?
+    let out = std.bytes.Bytes.new()
+    snmp.ber.encode_constructed(mut out, snmp.ber.TAG_SEQUENCE, body)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a v2c message from a datagram.
+pub fn decode(data: [u8]) -> Message fails { snmp.errors.Error } {
+    if data.len() == 0 {
+        fail snmp.errors.decode("empty SNMP datagram")
+    }
+    if data.len() > snmp.ber.MAX_PACKET {
+        fail snmp.errors.decode("SNMP datagram exceeds packet cap")
+    }
+    let h = snmp.ber.read_header(data, 0, data.len())?
+    if h.tag != snmp.ber.TAG_SEQUENCE {
+        fail snmp.errors.decode("SNMP message is not a SEQUENCE")
+    }
+    if h.tlv_len() != data.len() {
+        fail snmp.errors.decode("trailing bytes after SNMP message")
+    }
+    let start = h.header_len
+    let stop = start + h.content_len
+    let ver = snmp.ber.decode_integer(data, start, stop)?
+    if ver.0 != VERSION {
+        fail snmp.errors.Error.UnsupportedVersion(ver.0)
+    }
+    let comm_h = snmp.ber.read_header(data, ver.1, stop)?
+    if comm_h.tag != snmp.ber.TAG_OCTET_STRING {
+        fail snmp.errors.decode("community is not an OCTET STRING")
+    }
+    let comm_start = ver.1 + comm_h.header_len
+    let community = snmp.ber.copy_bytes(data, comm_start, comm_h.content_len)?
+    let pdu_at = comm_start + comm_h.content_len
+    let pdu = snmp.pdu.decode(data, pdu_at, stop, 1)?
+    if pdu.1 != stop {
+        fail snmp.errors.decode("trailing bytes in SNMP message")
+    }
+    Message { version: ver.0, community: community, pdu: pdu.0 }
+}
+
+/// Builds a request message.
+pub fn request(community: str, move pdu: snmp.pdu.Pdu) -> Message {
+    Message { version: VERSION, community: std.bytes.of_str(community), pdu: pdu }
+}
+
+/// True when `got` matches the request community.
+pub fn community_matches(expected: str, got: Vec<u8>) -> bool {
+    let want = std.bytes.of_str(expected)
+    if want.len() != got.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if want[i] != got[i] {
+            return false
+        }
+    }
+    true
+}
