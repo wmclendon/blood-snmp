@@ -101,7 +101,7 @@ SNMPv3 USM:
 
 The repository is private on Cursor Origin. Downstream packages such as `bloodline` depend on the `snmp` package inside this repo.
 
-Git tag `v0.1.0-alpha.1`:
+Git tag `v0.1.0-alpha.1`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
 
 ```blood
 Package {
@@ -114,9 +114,10 @@ Package {
                 url: "https://origin.cursor.com/will-mclendon/blood-snmp.git",
                 tag: "v0.1.0-alpha.1",
                 path: "snmp"
-            }
+            },
+            caps: [.Net, .Clock]
         }
-    ],
+    ]
 }
 ```
 
@@ -132,7 +133,7 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "snmp", source: .Path { path: "../blood-snmp/snmp" } }
-    ],
+    ]
 }
 ```
 
