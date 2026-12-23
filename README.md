@@ -2,6 +2,8 @@
 
 Pure-Blood SNMP client library (`snmp`) and `bsnmpwalk`, a small walk/get CLI.
 
+Repository: https://github.com/wmclendon/blood-snmp
+
 The library has no C/FFI and no `net-snmp` dependency. It supports read-only SNMPv2c and SNMPv3 USM: `GET`, `GETNEXT`, `GETBULK`, and `walk`.
 
 Pinned toolchain: **Blood v0.0.19**. Blood is pre-alpha; APIs can change before 1.0.
@@ -106,7 +108,7 @@ Package {
     name: "my-app"
     version: "0.1.0"
     deps: [
-        Dep { name: "snmp", source: .Git { url: "https://origin.cursor.com/will-mclendon/blood-snmp.git", tag: "v0.1.0-alpha.1", path: "snmp" }, caps: [.Net, .Clock] }
+        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.1", path: "snmp" }, caps: [.Net, .Clock] }
     ]
 }
 ```
