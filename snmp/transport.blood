@@ -1,5 +1,7 @@
 namespace snmp.transport
 
+// Datagram transport service. Live UDP and an in-memory fake both implement it.
+
 /// One request datagram in, one response datagram out. `.None` means the wait timed out.
 pub service Transport {
     fn exchange(target: std.sys.SocketAddr, request: [u8], timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error };

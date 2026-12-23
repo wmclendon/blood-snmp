@@ -4,86 +4,81 @@ Pure-Blood SNMP client library (`snmp`) and `bsnmpwalk`, a small walk/get CLI.
 
 The library has no C/FFI and no `net-snmp` dependency. It supports read-only SNMPv2c and SNMPv3 USM: `GET`, `GETNEXT`, `GETBULK`, and `walk`.
 
-Pinned toolchain: **Blood 0.0.19**. Blood is pre-alpha; APIs can change before 1.0.
+Pinned toolchain: **Blood v0.0.19**. Blood is pre-alpha; APIs can change before 1.0.
 
 **Crypto disclaimer:** Blood's `std.crypto` is early pre-alpha and unaudited. SNMPv3 authentication and privacy in this library are not for production security use until that changes. AES-128-CFB uses a pure-Blood AES-128 block encrypt because Blood 0.0.19 does not export a public raw AES block or CFB mode.
 
-## Layout
+This is the `v0.1.0-alpha.1` release. The Git tag is `v0.1.0-alpha.1`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.1`.
 
-```text
-workspace.blood
-snmp/          reusable library
-bsnmpwalk/     demo CLI
-```
-
-Blood packages keep sources at the package root (`blood new --lib`), not under `src/`.
-
-## Build and test
+## Install Blood
 
 ```sh
-# Blood 0.0.19+, Clang 16+, and lld on Linux
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/install.sh
+sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
+blood --version
+```
 
+Use Blood **v0.0.19**. Clang 16+ and `lld` are required on Linux.
+
+## Build, test, and install `bsnmpwalk`
+
+```sh
 blood check
 blood lint
 blood test
 blood build bsnmpwalk.main -o ./bin/bsnmpwalk
+install -m 755 ./bin/bsnmpwalk ~/.local/bin/bsnmpwalk
 ```
 
-`blood test` includes OID/BER/PDU unit tests, USM key-localization and AES-CFB vectors, SNMPv3 BER/Report tests, fake-transport client tests, and live UDP loopback tests against an in-process mock responder.
+## Library quickstart
 
-## Use `snmp` as a dependency
+`Client` methods need the `snmp.transport.Transport` service. Live code uses `snmp.transport.Transport.Live()`. Tests can `provide { snmp.transport.Transport.Memory(agent) }` with an in-memory MIB.
 
-During development, add the library by path:
-
-```sh
-blood pkg add ../blood-snmp/snmp
-```
-
-After a Git tag exists:
-
-```sh
-blood pkg add github:OWNER/blood-snmp@v0.1.0 --path snmp
-```
-
-Example SNMPv2c client (live UDP):
+### SNMPv2c
 
 ```blood
 let target = snmp.udp.resolve("127.0.0.1", 161)?
-let root = snmp.oid.parse("1.3.6.1.2.1.1")?
+let cfg = snmp.client.Config.v2c(target, "public")
 provide { snmp.transport.Transport.Live() } {
-    let c = snmp.client.Client.new(target, "public", snmp.client.Options.default())
+    let c = snmp.client.Client.open(cfg)?
+    let root = snmp.tables.parse_root(snmp.tables.SYSTEM)?
     let walked = snmp.client.walk(mut c, root)?
     for vb in walked.varbinds {
-        // vb.oid, vb.value
+        let line = snmp.value.format_line(vb.oid, snmp.mock.clone_value(vb.value))
     }
 }
 ```
 
-Example SNMPv3 `authPriv` client:
+### SNMPv3 `authPriv`
 
 ```blood
 let target = snmp.udp.resolve("127.0.0.1", 161)?
+let cfg = snmp.client.Config.v3(
+    target,
+    "v3authprivsha",
+    .AuthPriv,
+    .Sha1,
+    "authpass1234",
+    .Aes128,
+    "privpass1234",
+    "",
+)
 provide { snmp.transport.Transport.Live() } {
-    let c = snmp.client.Client.v3(
-        target,
-        "v3authprivsha",
-        .AuthPriv,
-        .Sha1,
-        "authpass1234",
-        .Aes128,
-        "privpass1234",
-        "",
-        snmp.client.Options.default(),
-    )
+    let c = snmp.client.Client.open(cfg)?
     let oid = snmp.oid.parse("1.3.6.1.2.1.1.5.0")?
-    let oids: Vec<snmp.oid.Oid> = []
-    oids.push(oid)
-    let vbs = snmp.client.get(mut c, oids)?
+    let vb = snmp.client.get_one(mut c, oid)?
+    let name = snmp.value.as_str(snmp.mock.clone_value(vb.value)) ?? ""
 }
 ```
 
-`Client` methods need the `snmp.transport.Transport` service. Tests can `provide { snmp.transport.Transport.Memory(agent) }` with an in-memory MIB.
+`Config` / `Client.open` cover both versions. `Client.new` and `Client.v3` remain available. `get`, `get_many`, `get_one`, `get_next`, `get_bulk`, and `walk` are the request primitives.
+
+OID helpers: `is_prefix_of`, `suffix`, `index_arcs`, `last_arc`, `append_arc`. Value accessors: `as_str`, `as_bytes`, `as_i64`, `as_u64`, `as_oid`, `as_ip`, `as_mac`, plus `format_ip` and `format_mac`.
+
+Well-known roots live in `snmp.tables`: `SYSTEM`, `IF_TABLE`, `IF_X_TABLE`, `IP_ADDR_TABLE`, `IP_NET_TO_MEDIA`, `DOT1D_TP_FDB`, `LLDP_REM_TABLE`, `CDP_CACHE_TABLE`.
+
+See `examples/README.md` for the same snippets, including table-index extraction.
 
 Walk policy:
 
@@ -102,19 +97,58 @@ SNMPv3 USM:
 - Authentication: HMAC-MD5-96, HMAC-SHA-1-96, HMAC-SHA-256-192.
 - Privacy: AES-128-CFB (RFC 3826).
 
+## Depend on `snmp` from `bloodline`
+
+The repository is private on Cursor Origin. Downstream packages such as `bloodline` depend on the `snmp` package inside this repo.
+
+Git tag `v0.1.0-alpha.1`:
+
+```blood
+Package {
+    name: "bloodline"
+    version: "0.1.0"
+    deps: [
+        Dep {
+            name: "snmp",
+            source: .Git {
+                url: "https://origin.cursor.com/will-mclendon/blood-snmp.git",
+                tag: "v0.1.0-alpha.1",
+                path: "snmp"
+            }
+        }
+    ],
+}
+```
+
+Local path during development: Blood 0.0.19 path dependencies must be members of a workspace at their common ancestor.
+
+```blood
+Workspace { members: ["bloodline", "blood-snmp/snmp"] }
+```
+
+```blood
+Package {
+    name: "bloodline"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "snmp", source: .Path { path: "../blood-snmp/snmp" } }
+    ],
+}
+```
+
 ## `bsnmpwalk`
 
 ```sh
-./bin/bsnmpwalk -c public 127.0.0.1
-./bin/bsnmpwalk -c public -p 161 --no-bulk 127.0.0.1 1.3.6.1.2.1
-./bin/bsnmpwalk --get 127.0.0.1 1.3.6.1.2.1.1.5.0
-./bin/bsnmpwalk --json 127.0.0.1
+bsnmpwalk -c public 127.0.0.1
+bsnmpwalk -c public -p 161 --no-bulk 127.0.0.1 1.3.6.1.2.1
+bsnmpwalk --get 127.0.0.1 1.3.6.1.2.1.1.5.0
+bsnmpwalk --json 127.0.0.1
 
 # SNMPv3
-./bin/bsnmpwalk -v 3 -u v3noauth -l noAuthNoPriv -p 1161 127.0.0.1
-./bin/bsnmpwalk -v 3 -u v3authsha -l authNoPriv -a SHA -A authpass1234 -p 1161 127.0.0.1 --get 1.3.6.1.2.1.1.5.0
-./bin/bsnmpwalk -v 3 -u v3authprivsha -l authPriv -a SHA -A authpass1234 -x AES -X privpass1234 -p 1161 127.0.0.1
-./bin/bsnmpwalk -v 3 -u v3authpriv256 -l authPriv -a SHA-256 -A authpass1234 -x AES -X privpass1234 -p 1161 127.0.0.1
+bsnmpwalk -v 3 -u v3noauth -l noAuthNoPriv -p 1161 127.0.0.1
+bsnmpwalk -v 3 -u v3authsha -l authNoPriv -a SHA -A authpass1234 -p 1161 127.0.0.1 --get 1.3.6.1.2.1.1.5.0
+bsnmpwalk -v 3 -u v3authprivsha -l authPriv -a SHA -A authpass1234 -x AES -X privpass1234 -p 1161 127.0.0.1
+bsnmpwalk -v 3 -u v3authpriv256 -l authPriv -a SHA-256 -A authpass1234 -x AES -X privpass1234 -p 1161 127.0.0.1
 ```
 
 Passphrases can also come from `SNMP_AUTH_PASS` and `SNMP_PRIV_PASS` when `-A` / `-X` are omitted.
@@ -152,6 +186,17 @@ A summary line goes to stderr. Exit status is `0` on success and `1` on failure.
 
 `--version` prints the program version. SNMP version is `-v` / `--snmp-version`, because Blood's CLI derive reserves `--version`.
 
+## Layout
+
+```text
+workspace.blood
+snmp/          reusable library
+bsnmpwalk/     demo CLI
+examples/      library snippets
+```
+
+Blood packages keep sources at the package root (`blood new --lib`), not under `src/`.
+
 ## Limitations
 
 - Read-only: no `SET`, traps, or informs.
@@ -163,4 +208,4 @@ A summary line goes to stderr. Exit status is `0` on success and `1` on failure.
 
 ## License
 
-Undecided. Keep this repository private until a license is chosen.
+MIT. See `LICENSE`.

@@ -1,30 +1,51 @@
 namespace snmp.ber
 
+// Minimal ASN.1 BER codec for the tags SNMP uses. Every read is bounds-checked.
+
 /// Maximum accepted SNMP datagram size.
 pub const MAX_PACKET: u64 = 65535
 
 /// Maximum SEQUENCE nesting depth.
 pub const MAX_DEPTH: u64 = 32
 
-/// ASN.1 / SNMP BER tags used by this codec.
+// ASN.1 / SNMP BER tags used by this codec.
+/// INTEGER tag.
 pub const TAG_INTEGER: u8 = 2
+/// OCTET STRING tag.
 pub const TAG_OCTET_STRING: u8 = 4
+/// NULL tag.
 pub const TAG_NULL: u8 = 5
+/// OBJECT IDENTIFIER tag.
 pub const TAG_OID: u8 = 6
+/// SEQUENCE tag.
 pub const TAG_SEQUENCE: u8 = 48
+/// IpAddress application tag.
 pub const TAG_IPADDRESS: u8 = 64
+/// Counter32 application tag.
 pub const TAG_COUNTER32: u8 = 65
+/// Gauge32 / Unsigned32 application tag.
 pub const TAG_GAUGE32: u8 = 66
+/// TimeTicks application tag.
 pub const TAG_TIMETICKS: u8 = 67
+/// Opaque application tag.
 pub const TAG_OPAQUE: u8 = 68
+/// Counter64 application tag.
 pub const TAG_COUNTER64: u8 = 70
+/// noSuchObject exception tag.
 pub const TAG_NO_SUCH_OBJECT: u8 = 128
+/// noSuchInstance exception tag.
 pub const TAG_NO_SUCH_INSTANCE: u8 = 129
+/// endOfMibView exception tag.
 pub const TAG_END_OF_MIB_VIEW: u8 = 130
+/// GetRequest-PDU tag.
 pub const TAG_GET_REQUEST: u8 = 160
+/// GetNextRequest-PDU tag.
 pub const TAG_GET_NEXT: u8 = 161
+/// Response-PDU tag.
 pub const TAG_RESPONSE: u8 = 162
+/// GetBulkRequest-PDU tag.
 pub const TAG_GET_BULK: u8 = 165
+/// Report-PDU tag.
 pub const TAG_REPORT: u8 = 168
 
 /// A decoded tag-length-value header.

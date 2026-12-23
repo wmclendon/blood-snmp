@@ -1,5 +1,7 @@
 namespace snmp.v2c
 
+// SNMPv2c message framing: version, community, and PDU.
+
 /// SNMPv2c version number on the wire.
 pub const VERSION: i64 = 1
 

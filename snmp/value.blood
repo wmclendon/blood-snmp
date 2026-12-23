@@ -1,20 +1,136 @@
 namespace snmp.value
 
+// SNMP varbind values, typed accessors, and net-snmp-style formatting.
+
 /// An SNMP varbind value, including v2c exceptions.
 pub enum Value {
+    /// Signed INTEGER.
     Integer { n: i64 }
+    /// OCTET STRING payload.
     OctetString { bytes: Vec<u8> }
+    /// NULL.
     Null
+    /// OBJECT IDENTIFIER.
     Oid { oid: snmp.oid.Oid }
+    /// IPv4 address.
     IpAddress { octets: Vec<u8> }
+    /// Counter32.
     Counter32 { n: u64 }
+    /// Gauge32 / Unsigned32.
     Gauge32 { n: u64 }
+    /// TimeTicks in hundredths of a second.
     TimeTicks { n: u64 }
+    /// Opaque bytes.
     Opaque { bytes: Vec<u8> }
+    /// Counter64.
     Counter64 { n: u64 }
+    /// noSuchObject exception.
     NoSuchObject
+    /// noSuchInstance exception.
     NoSuchInstance
+    /// endOfMibView exception.
     EndOfMibView
+}
+
+/// UTF-8 text of an OCTET STRING, or `.None` when the value is not a UTF-8 string.
+pub fn as_str(v: Value) -> Option<str> {
+    if v is .OctetString(bytes) {
+        if std.bytes.is_valid_utf8(bytes) {
+            return .Some(std.bytes.to_str(bytes) ?? "")
+        }
+    }
+    .None
+}
+
+/// Raw bytes of an OCTET STRING, Opaque, or IpAddress.
+pub fn as_bytes(v: Value) -> Option<Vec<u8>> {
+    match v {
+        .OctetString(bytes) => .Some(bytes.clone()),
+        .Opaque(bytes) => .Some(bytes.clone()),
+        .IpAddress(octets) => .Some(octets.clone()),
+        _ => .None,
+    }
+}
+
+/// Signed INTEGER, or `.None` for other types.
+pub fn as_i64(v: Value) -> Option<i64> {
+    if v is .Integer(n) {
+        return .Some(n)
+    }
+    .None
+}
+
+/// Unsigned view of INTEGER (>= 0), Counter32/64, Gauge32, or TimeTicks.
+pub fn as_u64(v: Value) -> Option<u64> {
+    match v {
+        .Integer(n) => if n >= 0 { .Some(n.to_u64()) } else { .None },
+        .Counter32(n) => .Some(n),
+        .Gauge32(n) => .Some(n),
+        .TimeTicks(n) => .Some(n),
+        .Counter64(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// OBJECT IDENTIFIER payload, or `.None`.
+pub fn as_oid(v: Value) -> Option<snmp.oid.Oid> {
+    if v is .Oid(oid) {
+        return .Some(oid.clone())
+    }
+    .None
+}
+
+/// Four IPv4 octets from IpAddress or a 4-byte OCTET STRING.
+pub fn as_ip(v: Value) -> Option<Vec<u8>> {
+    if v is .IpAddress(octets) {
+        if octets.len() == 4 {
+            return .Some(octets.clone())
+        }
+    }
+    if v is .OctetString(bytes) {
+        if bytes.len() == 4 {
+            return .Some(bytes.clone())
+        }
+    }
+    .None
+}
+
+/// Six-byte MAC from an OCTET STRING, formatted `aa:bb:cc:dd:ee:ff`.
+pub fn as_mac(v: Value) -> Option<str> {
+    if v is .OctetString(bytes) {
+        if bytes.len() == 6 {
+            return .Some(format_mac(bytes))
+        }
+    }
+    .None
+}
+
+/// Dotted IPv4 text. Non-4-byte inputs fall back to hex.
+pub fn format_ip(octets: Vec<u8>) -> str {
+    if octets.len() != 4 {
+        return hex_bytes(octets)
+    }
+    let s = ""
+    s.push_u64(octets[0].to_u64())
+    s.push(".")
+    s.push_u64(octets[1].to_u64())
+    s.push(".")
+    s.push_u64(octets[2].to_u64())
+    s.push(".")
+    s.push_u64(octets[3].to_u64())
+    s
+}
+
+/// Colon-separated lowercase MAC text.
+pub fn format_mac(bytes: Vec<u8>) -> str {
+    let s = ""
+    for i in 0..bytes.len() {
+        if i > 0 {
+            s.push(":")
+        }
+        push_byte_hex_lower(mut s, bytes[i])
+    }
+    s
 }
 
 /// True for the three SNMPv2c exception values.
@@ -106,21 +222,6 @@ priv fn u_text(n: u64) -> str {
     s
 }
 
-priv fn format_ip(octets: Vec<u8>) -> str {
-    if octets.len() != 4 {
-        return hex_bytes(octets)
-    }
-    let s = ""
-    s.push_u64(octets[0].to_u64())
-    s.push(".")
-    s.push_u64(octets[1].to_u64())
-    s.push(".")
-    s.push_u64(octets[2].to_u64())
-    s.push(".")
-    s.push_u64(octets[3].to_u64())
-    s
-}
-
 priv fn format_ticks(n: u64) -> str {
     let hundredths = n % 100
     let total_secs = n / 100
@@ -189,6 +290,21 @@ priv fn push_ascii_digit(mut s: str, alphabet: str, idx: u8) {
     if i < alphabet.len() {
         let piece: view str = alphabet[i..i + 1]
         s.push(piece)
+    }
+}
+
+priv fn push_byte_hex_lower(mut s: str, b: u8) {
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    if hi < 10 {
+        push_ascii_digit(mut s, "0123456789", hi)
+    } else {
+        push_ascii_digit(mut s, "abcdef", hi - 10)
+    }
+    if lo < 10 {
+        push_ascii_digit(mut s, "0123456789", lo)
+    } else {
+        push_ascii_digit(mut s, "abcdef", lo - 10)
     }
 }
 

@@ -1,5 +1,7 @@
 namespace snmp.mock
 
+// In-process SNMP agent used by unit tests and the live UDP loopback suite.
+
 /// Answers one SNMPv2c or SNMPv3 request from `agent`.
 pub fn answer(mut agent: snmp.transport.Agent, request: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
     if snmp.v3.is_v3(request) {

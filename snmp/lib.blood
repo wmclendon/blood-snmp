@@ -1,7 +1,9 @@
 namespace snmp
 
-/// Package version for the pure-Blood SNMP client library.
-pub const VERSION: str = "0.2.0"
+/// Library version. Matches the `v0.1.0-alpha.1` Git tag.
+pub const VERSION: str = "0.1.0-alpha.1"
+
+// Pure-Blood SNMP client library: SNMPv2c and SNMPv3 USM, read-only.
 
 /// Default SNMPv2c UDP port.
 pub const DEFAULT_PORT: u16 = 161

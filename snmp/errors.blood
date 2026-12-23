@@ -1,5 +1,7 @@
 namespace snmp.errors
 
+// Typed failures returned by the SNMP library. Callers match on these variants.
+
 /// Recoverable failures from OID parsing, BER, SNMP framing, USM, transport, and walks.
 @derive(Eq, Show)
 pub enum Error {

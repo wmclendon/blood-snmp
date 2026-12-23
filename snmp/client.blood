@@ -1,5 +1,7 @@
 namespace snmp.client
 
+// SNMP client: unified v2c/v3 config, GET, GETNEXT, GETBULK, and walk.
+
 /// Per-client timeouts, retries, and walk policy.
 @derive(Copy)
 pub struct Options {
@@ -14,6 +16,30 @@ pub struct Options {
 pub struct Walk {
     pub varbinds: Vec<snmp.pdu.Varbind>,
     pub requests: u64,
+}
+
+/// SNMP protocol version selected by a unified `Config`.
+@derive(Copy, Eq, Show)
+pub enum Version {
+    /// SNMPv2c community-based access.
+    V2c
+    /// SNMPv3 User-based Security Model.
+    V3
+}
+
+/// Unified SNMPv2c / SNMPv3 client configuration for callers such as `bloodline`.
+pub struct Config {
+    pub target: std.sys.SocketAddr,
+    pub version: Version,
+    pub community: str,
+    pub user: str,
+    pub level: snmp.usm.Level,
+    pub auth_proto: snmp.usm.AuthProto,
+    pub auth_pass: str,
+    pub priv_proto: snmp.usm.PrivProto,
+    pub priv_pass: str,
+    pub context: str,
+    pub options: Options,
 }
 
 /// SNMP client bound to one target. SNMPv2c uses `community`; SNMPv3 uses USM fields.
@@ -71,6 +97,59 @@ pub fn Client.new(target: std.sys.SocketAddr, community: str, options: Options) 
     }
 }
 
+/// SNMPv2c config with default timeouts and walk policy.
+pub fn Config.v2c(target: std.sys.SocketAddr, community: str) -> Config {
+    Config {
+        target: target,
+        version: .V2c,
+        community: community.clone(),
+        user: "",
+        level: .NoAuthNoPriv,
+        auth_proto: .None,
+        auth_pass: "",
+        priv_proto: .None,
+        priv_pass: "",
+        context: "",
+        options: Options.default(),
+    }
+}
+
+/// SNMPv3 config. Empty auth/priv fields are valid for `noAuthNoPriv`.
+pub fn Config.v3(target: std.sys.SocketAddr, user: str, level: snmp.usm.Level, auth_proto: snmp.usm.AuthProto, auth_pass: str, priv_proto: snmp.usm.PrivProto, priv_pass: str, context: str) -> Config {
+    Config {
+        target: target,
+        version: .V3,
+        community: "",
+        user: user.clone(),
+        level: level,
+        auth_proto: auth_proto,
+        auth_pass: auth_pass.clone(),
+        priv_proto: priv_proto,
+        priv_pass: priv_pass.clone(),
+        context: context.clone(),
+        options: Options.default(),
+    }
+}
+
+/// Builds a client from a unified v2c or v3 config.
+pub fn Client.open(cfg: Config) -> Client fails { snmp.errors.Error } {
+    if cfg.version is .V2c {
+        let c = Client.new(cfg.target, cfg.community, cfg.options)
+        return c
+    }
+    if cfg.user.len() == 0 {
+        fail snmp.errors.auth("SNMPv3 requires a user name")
+    }
+    if snmp.usm.Level.needs_auth(cfg.level) && cfg.auth_pass.len() == 0 {
+        fail snmp.errors.auth("SNMPv3 auth level requires an auth passphrase")
+    }
+    if snmp.usm.Level.needs_priv(cfg.level) && cfg.priv_pass.len() == 0 {
+        fail snmp.errors.priv_fail("SNMPv3 authPriv requires a privacy passphrase")
+    }
+    let c = Client.v3(cfg.target, cfg.user, cfg.level, cfg.auth_proto, cfg.auth_pass, cfg.priv_proto, cfg.priv_pass, cfg.context, cfg.options)
+    c
+}
+
 /// Builds an SNMPv3 USM client. Engine discovery runs on the first request.
 pub fn Client.v3(target: std.sys.SocketAddr, user: str, level: snmp.usm.Level, auth_proto: snmp.usm.AuthProto, auth_pass: str, priv_proto: snmp.usm.PrivProto, priv_pass: str, context: str, options: Options) -> Client {
     let auth = if snmp.usm.Level.needs_auth(level) { auth_proto } else { snmp.usm.AuthProto.None }
@@ -104,6 +183,23 @@ pub fn get(mut c: Client, oids: Vec<snmp.oid.Oid>) -> Vec<snmp.pdu.Varbind> need
     let pdu = snmp.pdu.request(.Get, take_id(mut c), oids, 0, 0)
     let resp = exchange_pdu(mut c, pdu)?
     finish_response(move resp)?
+}
+
+/// GET of one or more OIDs. Alias of `get` for multi-OID callers.
+pub fn get_many(mut c: Client, oids: Vec<snmp.oid.Oid>) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    get(mut c, oids)?
+}
+
+/// GET of a single OID. Fails when the agent returns no varbind.
+pub fn get_one(mut c: Client, move oid: snmp.oid.Oid) -> snmp.pdu.Varbind needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let oids: Vec<snmp.oid.Oid> = []
+    oids.push(move oid)
+    let vbs = get(mut c, oids)?
+    if vbs.len() == 0 {
+        fail snmp.errors.decode("GET returned no varbinds")
+    }
+    let first = vbs[0]
+    snmp.pdu.Varbind { oid: first.oid.clone(), value: snmp.mock.clone_value(first.value) }
 }
 
 /// GETNEXT of one or more OIDs.

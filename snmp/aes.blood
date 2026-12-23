@@ -1,5 +1,7 @@
 namespace snmp.aes
 
+// Pure-Blood AES-128 and AES-128-CFB128 for SNMPv3 privacy (RFC 3826).
+
 /// AES block size in bytes.
 pub const BLOCK: u64 = 16
 

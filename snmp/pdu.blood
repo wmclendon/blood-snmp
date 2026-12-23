@@ -1,12 +1,19 @@
 namespace snmp.pdu
 
+// SNMP PDUs, varbinds, and error-status names.
+
 /// SNMP PDU kinds used by this client.
 @derive(Copy, Eq, Show)
 pub enum Kind {
+    /// GetRequest-PDU.
     Get
+    /// GetNextRequest-PDU.
     GetNext
+    /// Response-PDU.
     Response
+    /// GetBulkRequest-PDU.
     GetBulk
+    /// SNMPv3 Report-PDU.
     Report
 }
 

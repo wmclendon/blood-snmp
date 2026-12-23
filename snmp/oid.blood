@@ -1,5 +1,7 @@
 namespace snmp.oid
 
+// SNMP object identifiers: parse, format, prefix/index helpers, and BER contents.
+
 /// Maximum number of arcs accepted in one OID.
 pub const MAX_ARCS: u64 = 128
 
@@ -138,6 +140,42 @@ pub fn cmp(a: Oid, b: Oid) -> Ordering {
 /// True when `a` is strictly less than `b` in lexicographic order.
 pub fn less(a: Oid, b: Oid) -> bool {
     cmp(a, b) is .Less
+}
+
+/// Last arc of `oid`. Useful as a scalar instance (`.0`) or a one-arc table index.
+pub fn last_arc(o: Oid) -> u32 fails { snmp.errors.Error } {
+    if o.arcs.len() == 0 {
+        fail snmp.errors.decode("OID has no arcs")
+    }
+    o.arcs[o.arcs.len() - 1]
+}
+
+/// Appends one arc and returns the new OID.
+pub fn append_arc(o: Oid, arc: u32) -> Oid {
+    let arcs = o.arcs.clone()
+    arcs.push(arc)
+    Oid { arcs: arcs }
+}
+
+/// Arcs of `oid` that follow `prefix`. Fails when `prefix` is not a prefix of `oid`.
+pub fn suffix(prefix: Oid, oid: Oid) -> Oid fails { snmp.errors.Error } {
+    if !is_prefix_of(prefix, oid) {
+        fail snmp.errors.decode("OID is not under the given prefix")
+    }
+    let arcs: Vec<u32> = []
+    for i in prefix.arcs.len()..oid.arcs.len() {
+        arcs.push(oid.arcs[i])
+    }
+    Oid { arcs: arcs }
+}
+
+/// Table index arcs of `instance` after a column or table `prefix`.
+///
+/// For `ifDescr.5` under `ifDescr` (`1.3.6.1.2.1.2.2.1.2`) this returns `[5]`.
+/// For `ipAdEntAddr.10.0.0.1` it returns the four IP arcs.
+pub fn index_arcs(prefix: Oid, instance: Oid) -> Vec<u32> fails { snmp.errors.Error } {
+    let rest = suffix(prefix, instance)?
+    rest.arcs
 }
 
 /// Encodes OID contents (no tag or length) in BER.

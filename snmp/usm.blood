@@ -1,5 +1,7 @@
 namespace snmp.usm
 
+// SNMPv3 USM: security levels, password-to-key, localization, and HMAC tags.
+
 /// USM authentication protocol.
 @derive(Copy, Eq, Show)
 pub enum AuthProto {

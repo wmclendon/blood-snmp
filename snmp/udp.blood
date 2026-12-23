@@ -1,5 +1,7 @@
 namespace snmp.udp
 
+// Live UDP helpers: resolve a host and bind a loopback socket for tests.
+
 priv fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }

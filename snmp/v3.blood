@@ -1,5 +1,7 @@
 namespace snmp.v3
 
+// SNMPv3 message framing (RFC 3412), USM parameters, and Report classification.
+
 /// SNMPv3 version number on the wire.
 pub const VERSION: i64 = 3
 
@@ -401,6 +403,9 @@ priv fn decode_usm(data: [u8], at: u64, end: u64) -> Usm fails { snmp.errors.Err
     let start = at + h.header_len
     let stop = start + h.content_len
     let eng = decode_octet(data, start, stop)?
+    if eng.0.len() != 0 && (eng.0.len() < 5 || eng.0.len() > 32) {
+        fail snmp.errors.decode("SNMPv3 engine ID length is out of range")
+    }
     let boots = snmp.ber.decode_integer(data, eng.1, stop)?
     let time = snmp.ber.decode_integer(data, boots.1, stop)?
     let user = decode_octet(data, time.1, stop)?
