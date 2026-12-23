@@ -5,7 +5,7 @@ pub service Transport {
     fn exchange(target: std.sys.SocketAddr, request: [u8], timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error };
 }
 
-/// In-memory SNMPv2c agent used by deterministic client tests.
+/// In-memory SNMP agent used by deterministic client tests.
 pub struct Agent {
     pub mib: Vec<snmp.pdu.Varbind>,
     pub drop_left: u64,
@@ -16,6 +16,10 @@ pub struct Agent {
     pub too_big_over: u64,
     pub reject_bulk: bool,
     pub requests: u64,
+    pub v3_engine_id: Vec<u8>,
+    pub v3_boots: i64,
+    pub v3_time: i64,
+    pub v3_not_in_time_once: bool,
 }
 
 priv fn release_agent(move state: Shared<Mutex<Agent>>) {
@@ -34,6 +38,10 @@ pub fn Agent.from_mib(move mib: Vec<snmp.pdu.Varbind>) -> Agent {
         too_big_over: 0,
         reject_bulk: false,
         requests: 0,
+        v3_engine_id: std.bytes.of_str("blood-snmp-v3"),
+        v3_boots: 1,
+        v3_time: 100,
+        v3_not_in_time_once: false,
     }
 }
 

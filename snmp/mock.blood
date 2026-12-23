@@ -1,11 +1,51 @@
 namespace snmp.mock
 
-/// Answers one SNMPv2c request from `agent`.
+/// Answers one SNMPv2c or SNMPv3 request from `agent`.
 pub fn answer(mut agent: snmp.transport.Agent, request: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    if snmp.v3.is_v3(request) {
+        return answer_v3(mut agent, request)?
+    }
     let msg = snmp.v2c.decode(request)?
     let pdu = handle(mut agent, msg.pdu)?
     let reply = snmp.v2c.Message { version: 1, community: msg.community, pdu: pdu }
     snmp.v2c.encode(reply)?
+}
+
+priv fn answer_v3(mut agent: snmp.transport.Agent, request: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    let msg = snmp.v3.decode_unverified(request)?
+    agent.v3_time += 1
+    if msg.usm.engine_id.len() == 0 {
+        let report = snmp.v3.report_pdu(msg.scoped.pdu.request_id, snmp.v3.OID_UNKNOWN_ENGINE, 1)?
+        return encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, report)?
+    }
+    if agent.v3_not_in_time_once {
+        agent.v3_not_in_time_once = false
+        agent.v3_time += 5
+        let report = snmp.v3.report_pdu(msg.scoped.pdu.request_id, snmp.v3.OID_NOT_IN_TIME, 1)?
+        return encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, report)?
+    }
+    let pdu = handle(mut agent, msg.scoped.pdu)?
+    encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, pdu)?
+}
+
+priv fn encode_v3_reply(agent: snmp.transport.Agent, msg_id: i64, user: Vec<u8>, context_name: Vec<u8>, move pdu: snmp.pdu.Pdu) -> Vec<u8> fails { snmp.errors.Error } {
+    let out = snmp.v3.Outgoing {
+        msg_id: msg_id,
+        flags: 0,
+        engine_id: agent.v3_engine_id.clone(),
+        boots: agent.v3_boots,
+        time: agent.v3_time,
+        user: user.clone(),
+        context_engine_id: agent.v3_engine_id.clone(),
+        context_name: context_name.clone(),
+        pdu: pdu,
+        auth: .None,
+        auth_key: [],
+        priv_proto: .None,
+        priv_key: [],
+        salt: [],
+    }
+    snmp.v3.encode(out)?
 }
 
 priv fn handle(mut agent: snmp.transport.Agent, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu fails { snmp.errors.Error } {
@@ -135,7 +175,7 @@ priv fn vb(move arcs: Vec<u32>, move value: snmp.value.Value) -> snmp.pdu.Varbin
     snmp.pdu.Varbind { oid: snmp.oid.Oid.from_arcs(move arcs), value: value }
 }
 
-/// Serves SNMPv2c on an already-bound UDP socket until `max_requests` have been answered
+/// Serves SNMP on an already-bound UDP socket until `max_requests` have been answered
 /// or `idle_timeout_ns` passes with no datagram.
 pub fn serve_udp(raw: i32, move mib: Vec<snmp.pdu.Varbind>, max_requests: u64, drop_first: u64, idle_timeout_ns: u64) needs { std.sys.Net, std.sys.Poll } {
     let fd = std.os.from_raw(raw)

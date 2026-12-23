@@ -1,0 +1,543 @@
+namespace snmp.v3
+
+/// SNMPv3 version number on the wire.
+pub const VERSION: i64 = 3
+
+/// USM security model.
+pub const SECURITY_MODEL: i64 = 3
+
+/// Default msgMaxSize advertised by this client.
+pub const MAX_SIZE: i64 = 65507
+
+/// msgFlags: authentication.
+pub const FLAG_AUTH: u8 = 1
+
+/// msgFlags: privacy.
+pub const FLAG_PRIV: u8 = 2
+
+/// msgFlags: reportable.
+pub const FLAG_REPORTABLE: u8 = 4
+
+/// usmStatsUnsupportedSecLevels.0
+pub const OID_UNSUPPORTED_SEC: str = "1.3.6.1.6.3.15.1.1.1.0"
+
+/// usmStatsNotInTimeWindows.0
+pub const OID_NOT_IN_TIME: str = "1.3.6.1.6.3.15.1.1.2.0"
+
+/// usmStatsUnknownUserNames.0
+pub const OID_UNKNOWN_USER: str = "1.3.6.1.6.3.15.1.1.3.0"
+
+/// usmStatsUnknownEngineIDs.0
+pub const OID_UNKNOWN_ENGINE: str = "1.3.6.1.6.3.15.1.1.4.0"
+
+/// usmStatsWrongDigests.0
+pub const OID_WRONG_DIGEST: str = "1.3.6.1.6.3.15.1.1.5.0"
+
+/// usmStatsDecryptionErrors.0
+pub const OID_DECRYPT_ERROR: str = "1.3.6.1.6.3.15.1.1.6.0"
+
+/// HeaderData from RFC 3412.
+@derive(Copy, Eq)
+pub struct Header {
+    pub msg_id: i64,
+    pub max_size: i64,
+    pub flags: u8,
+    pub security_model: i64,
+}
+
+/// USM security parameters from RFC 3414.
+pub struct Usm {
+    pub engine_id: Vec<u8>,
+    pub boots: i64,
+    pub time: i64,
+    pub user: Vec<u8>,
+    pub auth_params: Vec<u8>,
+    pub priv_params: Vec<u8>,
+}
+
+/// ScopedPDU plaintext.
+pub struct Scoped {
+    pub context_engine_id: Vec<u8>,
+    pub context_name: Vec<u8>,
+    pub pdu: snmp.pdu.Pdu,
+}
+
+/// A decoded SNMPv3 message. `scoped_bytes` is the ScopedPDU encoding
+/// (already decrypted when privacy was used).
+pub struct Message {
+    pub header: Header,
+    pub usm: Usm,
+    pub scoped: Scoped,
+    pub scoped_bytes: Vec<u8>,
+}
+
+/// Inputs for encoding one SNMPv3 datagram.
+pub struct Outgoing {
+    pub msg_id: i64,
+    pub flags: u8,
+    pub engine_id: Vec<u8>,
+    pub boots: i64,
+    pub time: i64,
+    pub user: Vec<u8>,
+    pub context_engine_id: Vec<u8>,
+    pub context_name: Vec<u8>,
+    pub pdu: snmp.pdu.Pdu,
+    pub auth: snmp.usm.AuthProto,
+    pub auth_key: Vec<u8>,
+    pub priv_proto: snmp.usm.PrivProto,
+    pub priv_key: Vec<u8>,
+    pub salt: Vec<u8>,
+}
+
+/// Encodes, authenticates, and optionally encrypts an SNMPv3 message.
+pub fn encode(msg: Outgoing) -> Vec<u8> fails { snmp.errors.Error } {
+    let scoped = encode_scoped(msg.context_engine_id, msg.context_name, msg.pdu)?
+    let priv_on = (msg.flags & FLAG_PRIV) != 0
+    let auth_on = (msg.flags & FLAG_AUTH) != 0
+    let scoped_payload = if priv_on {
+        if msg.priv_proto is .None {
+            fail snmp.errors.priv_fail("privacy requested without a privacy protocol")
+        }
+        if msg.salt.len() != 8 {
+            fail snmp.errors.priv_fail("AES privacy salt must be 8 bytes")
+        }
+        let iv = aes_iv(msg.boots, msg.time, msg.salt)?
+        let key = snmp.usm.aes_key(msg.priv_key)?
+        snmp.aes.cfb128_encrypt(key, iv, scoped)?
+    } else {
+        scoped
+    }
+    let auth_len = if auth_on { snmp.usm.mac_len(msg.auth) } else { 0 }
+    let zeros = zero_bytes(auth_len)
+    let priv_params = if priv_on { msg.salt.clone() } else { [] }
+    let usm = Usm {
+        engine_id: msg.engine_id.clone(),
+        boots: msg.boots,
+        time: msg.time,
+        user: msg.user.clone(),
+        auth_params: zeros,
+        priv_params: priv_params,
+    }
+    let packet = encode_raw(msg.msg_id, msg.flags, usm, scoped_payload, priv_on)?
+    if !auth_on {
+        return packet
+    }
+    seal_auth(packet, msg.auth, msg.auth_key)?
+}
+
+/// Decodes an SNMPv3 datagram. When `auth_key` is non-empty and auth is set,
+/// the MAC is verified. When `priv_key` is non-empty and priv is set, the
+/// ScopedPDU is decrypted.
+pub fn decode(data: [u8], auth: snmp.usm.AuthProto, auth_key: [u8], priv_key: [u8]) -> Message fails { snmp.errors.Error } {
+    if data.len() == 0 {
+        fail snmp.errors.decode("empty SNMPv3 datagram")
+    }
+    if data.len() > snmp.ber.MAX_PACKET {
+        fail snmp.errors.decode("SNMPv3 datagram exceeds packet cap")
+    }
+    let parsed = decode_raw(data)?
+    if (parsed.header.flags & FLAG_AUTH) != 0 {
+        if auth_key.len() == 0 {
+            fail snmp.errors.auth("authenticated SNMPv3 message but no auth key")
+        }
+        verify_auth(data, auth, auth_key)?
+    }
+    let scoped_bytes = if (parsed.header.flags & FLAG_PRIV) != 0 {
+        if priv_key.len() == 0 {
+            fail snmp.errors.priv_fail("encrypted SNMPv3 message but no privacy key")
+        }
+        if parsed.usm.priv_params.len() != 8 {
+            fail snmp.errors.priv_fail("AES privacy parameters must be 8 bytes")
+        }
+        let iv = aes_iv(parsed.usm.boots, parsed.usm.time, parsed.usm.priv_params)?
+        let key = snmp.usm.aes_key(priv_key)?
+        snmp.aes.cfb128_decrypt(key, iv, parsed.scoped_bytes)?
+    } else {
+        parsed.scoped_bytes.clone()
+    }
+    let scoped = decode_scoped(scoped_bytes)?
+    Message {
+        header: parsed.header,
+        usm: parsed.usm,
+        scoped: scoped,
+        scoped_bytes: scoped_bytes,
+    }
+}
+
+/// Decodes without verifying authentication or decrypting privacy.
+/// Used for discovery Reports, which are typically noAuthNoPriv.
+pub fn decode_unverified(data: [u8]) -> Message fails { snmp.errors.Error } {
+    let parsed = decode_raw(data)?
+    if (parsed.header.flags & FLAG_PRIV) != 0 {
+        fail snmp.errors.priv_fail("encrypted SNMPv3 message cannot be decoded unverified")
+    }
+    let scoped = decode_scoped(parsed.scoped_bytes)?
+    Message {
+        header: parsed.header,
+        usm: parsed.usm,
+        scoped: scoped,
+        scoped_bytes: parsed.scoped_bytes,
+    }
+}
+
+/// True when `data` looks like an SNMPv3 message (version 3).
+pub fn is_v3(data: [u8]) -> bool {
+    let decoded = try peek_version(data)
+    if decoded is .Ok(v) {
+        return v == VERSION
+    }
+    false
+}
+
+/// Report classification for engine discovery and USM errors.
+@derive(Copy, Eq, Show)
+pub enum ReportKind {
+    UnknownEngine
+    NotInTime
+    WrongDigest
+    UnknownUser
+    UnsupportedSec
+    DecryptError
+    Other
+}
+
+/// Classifies a Report PDU by its first varbind OID.
+pub fn report_kind(pdu: snmp.pdu.Pdu) -> ReportKind {
+    if !(pdu.kind is .Report) {
+        return .Other
+    }
+    if pdu.varbinds.len() == 0 {
+        return .Other
+    }
+    let text = snmp.oid.format(pdu.varbinds[0].oid, false)
+    if text == OID_UNKNOWN_ENGINE {
+        return .UnknownEngine
+    }
+    if text == OID_NOT_IN_TIME {
+        return .NotInTime
+    }
+    if text == OID_WRONG_DIGEST {
+        return .WrongDigest
+    }
+    if text == OID_UNKNOWN_USER {
+        return .UnknownUser
+    }
+    if text == OID_UNSUPPORTED_SEC {
+        return .UnsupportedSec
+    }
+    if text == OID_DECRYPT_ERROR {
+        return .DecryptError
+    }
+    .Other
+}
+
+/// Builds a Report PDU with one counter varbind.
+pub fn report_pdu(request_id: i64, oid_text: str, counter: u64) -> snmp.pdu.Pdu fails { snmp.errors.Error } {
+    let oid = snmp.oid.parse(oid_text)?
+    let vbs: Vec<snmp.pdu.Varbind> = []
+    vbs.push(snmp.pdu.Varbind { oid: oid, value: .Counter32(counter) })
+    snmp.pdu.Pdu {
+        kind: .Report,
+        request_id: request_id,
+        error_status: 0,
+        error_index: 0,
+        varbinds: vbs,
+    }
+}
+
+/// msgFlags for a security level, always reportable on requests.
+pub fn request_flags(level: snmp.usm.Level) -> u8 {
+    let flags = FLAG_REPORTABLE
+    if snmp.usm.Level.needs_auth(level) {
+        flags |= FLAG_AUTH
+    }
+    if snmp.usm.Level.needs_priv(level) {
+        flags |= FLAG_PRIV
+    }
+    flags
+}
+
+priv struct Raw {
+    header: Header,
+    usm: Usm,
+    scoped_bytes: Vec<u8>,
+}
+
+priv fn encode_raw(msg_id: i64, flags: u8, usm: Usm, scoped_payload: Vec<u8>, encrypted: bool) -> Vec<u8> fails { snmp.errors.Error } {
+    let header = std.bytes.Bytes.new()
+    snmp.ber.encode_integer(mut header, msg_id)?
+    snmp.ber.encode_integer(mut header, MAX_SIZE)?
+    let flag_byte: Vec<u8> = [flags]
+    snmp.ber.encode_octet_string(mut header, flag_byte)?
+    snmp.ber.encode_integer(mut header, SECURITY_MODEL)?
+    let header_tlv = std.bytes.Bytes.new()
+    snmp.ber.encode_constructed(mut header_tlv, snmp.ber.TAG_SEQUENCE, header)?
+
+    let usm_seq = encode_usm(usm)?
+    let usm_oct = std.bytes.Bytes.new()
+    snmp.ber.encode_octet_string(mut usm_oct, usm_seq)?
+
+    let scoped_tlv = std.bytes.Bytes.new()
+    if encrypted {
+        snmp.ber.encode_octet_string(mut scoped_tlv, scoped_payload)?
+    } else {
+        scoped_tlv.push_bytes(scoped_payload)
+    }
+
+    let body = std.bytes.Bytes.new()
+    snmp.ber.encode_integer(mut body, VERSION)?
+    body.push_bytes(header_tlv)
+    body.push_bytes(usm_oct)
+    body.push_bytes(scoped_tlv)
+    let out = std.bytes.Bytes.new()
+    snmp.ber.encode_constructed(mut out, snmp.ber.TAG_SEQUENCE, body)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_usm(usm: Usm) -> Vec<u8> fails { snmp.errors.Error } {
+    let body = std.bytes.Bytes.new()
+    snmp.ber.encode_octet_string(mut body, usm.engine_id)?
+    snmp.ber.encode_integer(mut body, usm.boots)?
+    snmp.ber.encode_integer(mut body, usm.time)?
+    snmp.ber.encode_octet_string(mut body, usm.user)?
+    snmp.ber.encode_octet_string(mut body, usm.auth_params)?
+    snmp.ber.encode_octet_string(mut body, usm.priv_params)?
+    let out = std.bytes.Bytes.new()
+    snmp.ber.encode_constructed(mut out, snmp.ber.TAG_SEQUENCE, body)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_scoped(context_engine_id: Vec<u8>, context_name: Vec<u8>, pdu: snmp.pdu.Pdu) -> Vec<u8> fails { snmp.errors.Error } {
+    let body = std.bytes.Bytes.new()
+    snmp.ber.encode_octet_string(mut body, context_engine_id)?
+    snmp.ber.encode_octet_string(mut body, context_name)?
+    snmp.pdu.encode(mut body, pdu)?
+    let out = std.bytes.Bytes.new()
+    snmp.ber.encode_constructed(mut out, snmp.ber.TAG_SEQUENCE, body)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_raw(data: [u8]) -> Raw fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, 0, data.len())?
+    if h.tag != snmp.ber.TAG_SEQUENCE {
+        fail snmp.errors.decode("SNMPv3 message is not a SEQUENCE")
+    }
+    if h.tlv_len() != data.len() {
+        fail snmp.errors.decode("trailing bytes after SNMPv3 message")
+    }
+    let start = h.header_len
+    let stop = start + h.content_len
+    let ver = snmp.ber.decode_integer(data, start, stop)?
+    if ver.0 != VERSION {
+        fail snmp.errors.Error.UnsupportedVersion(ver.0)
+    }
+    let header = decode_header(data, ver.1, stop)?
+    let usm_h = snmp.ber.read_header(data, header.1, stop)?
+    if usm_h.tag != snmp.ber.TAG_OCTET_STRING {
+        fail snmp.errors.decode("msgSecurityParameters is not an OCTET STRING")
+    }
+    let usm_start = header.1 + usm_h.header_len
+    let usm_stop = usm_start + usm_h.content_len
+    let usm = decode_usm(data, usm_start, usm_stop)?
+    let scoped_at = usm_stop
+    let encrypted = (header.0.flags & FLAG_PRIV) != 0
+    let scoped_bytes = if encrypted {
+        let sh = snmp.ber.read_header(data, scoped_at, stop)?
+        if sh.tag != snmp.ber.TAG_OCTET_STRING {
+            fail snmp.errors.decode("encryptedPDU is not an OCTET STRING")
+        }
+        let s0 = scoped_at + sh.header_len
+        if s0 + sh.content_len != stop {
+            fail snmp.errors.decode("trailing bytes after encryptedPDU")
+        }
+        snmp.ber.copy_bytes(data, s0, sh.content_len)?
+    } else {
+        let sh = snmp.ber.read_header(data, scoped_at, stop)?
+        if sh.tag != snmp.ber.TAG_SEQUENCE {
+            fail snmp.errors.decode("ScopedPDU is not a SEQUENCE")
+        }
+        if scoped_at + sh.tlv_len() != stop {
+            fail snmp.errors.decode("trailing bytes after ScopedPDU")
+        }
+        snmp.ber.copy_bytes(data, scoped_at, sh.tlv_len())?
+    }
+    Raw { header: header.0, usm: usm, scoped_bytes: scoped_bytes }
+}
+
+priv fn decode_header(data: [u8], at: u64, end: u64) -> (Header, u64) fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, at, end)?
+    if h.tag != snmp.ber.TAG_SEQUENCE {
+        fail snmp.errors.decode("msgGlobalData is not a SEQUENCE")
+    }
+    let start = at + h.header_len
+    let stop = start + h.content_len
+    let id = snmp.ber.decode_integer(data, start, stop)?
+    let sz = snmp.ber.decode_integer(data, id.1, stop)?
+    let flags_h = snmp.ber.read_header(data, sz.1, stop)?
+    if flags_h.tag != snmp.ber.TAG_OCTET_STRING || flags_h.content_len != 1 {
+        fail snmp.errors.decode("msgFlags must be a one-byte OCTET STRING")
+    }
+    let flags = snmp.ber.read_byte(data, sz.1 + flags_h.header_len, stop)?
+    let model_at = sz.1 + flags_h.tlv_len()
+    let model = snmp.ber.decode_integer(data, model_at, stop)?
+    if model.1 != stop {
+        fail snmp.errors.decode("trailing bytes in msgGlobalData")
+    }
+    if model.0 != SECURITY_MODEL {
+        fail snmp.errors.decode("unsupported SNMPv3 security model")
+    }
+    let header = Header { msg_id: id.0, max_size: sz.0, flags: flags, security_model: model.0 }
+    (header, at + h.tlv_len())
+}
+
+priv fn decode_usm(data: [u8], at: u64, end: u64) -> Usm fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, at, end)?
+    if h.tag != snmp.ber.TAG_SEQUENCE {
+        fail snmp.errors.decode("UsmSecurityParameters is not a SEQUENCE")
+    }
+    if at + h.tlv_len() != end {
+        fail snmp.errors.decode("trailing bytes in msgSecurityParameters")
+    }
+    let start = at + h.header_len
+    let stop = start + h.content_len
+    let eng = decode_octet(data, start, stop)?
+    let boots = snmp.ber.decode_integer(data, eng.1, stop)?
+    let time = snmp.ber.decode_integer(data, boots.1, stop)?
+    let user = decode_octet(data, time.1, stop)?
+    let auth = decode_octet(data, user.1, stop)?
+    let privp = decode_octet(data, auth.1, stop)?
+    if privp.1 != stop {
+        fail snmp.errors.decode("trailing bytes in UsmSecurityParameters")
+    }
+    Usm {
+        engine_id: eng.0,
+        boots: boots.0,
+        time: time.0,
+        user: user.0,
+        auth_params: auth.0,
+        priv_params: privp.0,
+    }
+}
+
+priv fn decode_scoped(data: [u8]) -> Scoped fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, 0, data.len())?
+    if h.tag != snmp.ber.TAG_SEQUENCE {
+        fail snmp.errors.decode("ScopedPDU is not a SEQUENCE")
+    }
+    if h.tlv_len() != data.len() {
+        fail snmp.errors.decode("trailing bytes after ScopedPDU")
+    }
+    let start = h.header_len
+    let stop = start + h.content_len
+    let eng = decode_octet(data, start, stop)?
+    let name = decode_octet(data, eng.1, stop)?
+    let pdu = snmp.pdu.decode(data, name.1, stop, 1)?
+    if pdu.1 != stop {
+        fail snmp.errors.decode("trailing bytes in ScopedPDU")
+    }
+    Scoped { context_engine_id: eng.0, context_name: name.0, pdu: pdu.0 }
+}
+
+priv fn decode_octet(data: [u8], at: u64, end: u64) -> (Vec<u8>, u64) fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, at, end)?
+    if h.tag != snmp.ber.TAG_OCTET_STRING {
+        fail snmp.errors.decode("expected OCTET STRING")
+    }
+    let start = at + h.header_len
+    let bytes = snmp.ber.copy_bytes(data, start, h.content_len)?
+    (bytes, start + h.content_len)
+}
+
+priv fn seal_auth(move packet: Vec<u8>, proto: snmp.usm.AuthProto, key: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    let span = auth_span(packet)?
+    let mac = snmp.usm.auth_tag(proto, key, packet)?
+    if mac.len() != span.1 {
+        fail snmp.errors.auth("MAC length does not match msgAuthenticationParameters")
+    }
+    let out = packet
+    for i in 0..mac.len() {
+        out[span.0 + i] = mac[i]
+    }
+    out
+}
+
+priv fn verify_auth(data: [u8], proto: snmp.usm.AuthProto, key: [u8]) -> () fails { snmp.errors.Error } {
+    let span = auth_span(data)?
+    let got = snmp.ber.copy_bytes(data, span.0, span.1)?
+    let zeroed = clone_bytes(data)
+    for i in 0..span.1 {
+        zeroed[span.0 + i] = 0
+    }
+    if !(snmp.usm.verify_tag(proto, key, zeroed, got)?) {
+        fail snmp.errors.auth("SNMPv3 authentication failed")
+    }
+}
+
+priv fn auth_span(data: [u8]) -> (u64, u64) fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, 0, data.len())?
+    let start = h.header_len
+    let stop = start + h.content_len
+    let ver = snmp.ber.decode_integer(data, start, stop)?
+    let header = decode_header(data, ver.1, stop)?
+    let usm_h = snmp.ber.read_header(data, header.1, stop)?
+    let usm_start = header.1 + usm_h.header_len
+    let usm_stop = usm_start + usm_h.content_len
+    let seq = snmp.ber.read_header(data, usm_start, usm_stop)?
+    let body = usm_start + seq.header_len
+    let body_end = body + seq.content_len
+    let eng = decode_octet(data, body, body_end)?
+    let boots = snmp.ber.decode_integer(data, eng.1, body_end)?
+    let time = snmp.ber.decode_integer(data, boots.1, body_end)?
+    let user = decode_octet(data, time.1, body_end)?
+    let auth_h = snmp.ber.read_header(data, user.1, body_end)?
+    if auth_h.tag != snmp.ber.TAG_OCTET_STRING {
+        fail snmp.errors.decode("msgAuthenticationParameters is not an OCTET STRING")
+    }
+    (user.1 + auth_h.header_len, auth_h.content_len)
+}
+
+priv fn aes_iv(boots: i64, time: i64, salt: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
+    if salt.len() != 8 {
+        fail snmp.errors.priv_fail("AES salt must be 8 bytes")
+    }
+    let iv: Vec<u8> = []
+    push_u32_be(mut iv, boots)
+    push_u32_be(mut iv, time)
+    for b in salt {
+        iv.push(b)
+    }
+    iv
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, value: i64) {
+    let v = if value < 0 { 0 } else { value.to_u64() }
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn peek_version(data: [u8]) -> i64 fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, 0, data.len())?
+    if h.tag != snmp.ber.TAG_SEQUENCE {
+        fail snmp.errors.decode("SNMP message is not a SEQUENCE")
+    }
+    let ver = snmp.ber.decode_integer(data, h.header_len, h.header_len + h.content_len)?
+    ver.0
+}
+
+priv fn zero_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0..n {
+        out.push(0)
+    }
+    out
+}
+
+priv fn clone_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data {
+        out.push(b)
+    }
+    out
+}

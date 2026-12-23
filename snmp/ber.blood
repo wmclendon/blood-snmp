@@ -25,6 +25,7 @@ pub const TAG_GET_REQUEST: u8 = 160
 pub const TAG_GET_NEXT: u8 = 161
 pub const TAG_RESPONSE: u8 = 162
 pub const TAG_GET_BULK: u8 = 165
+pub const TAG_REPORT: u8 = 168
 
 /// A decoded tag-length-value header.
 @derive(Copy, Eq)

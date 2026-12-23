@@ -2,11 +2,11 @@ namespace bsnmpwalk
 
 /// `bsnmpwalk` command-line flags.
 @derive(cli.Command)
-@cli.Command(name: "bsnmpwalk", about: "Walk or get SNMP OIDs using the pure-Blood snmp library", version: "0.1.0")
+@cli.Command(name: "bsnmpwalk", about: "Walk or get SNMP OIDs using the pure-Blood snmp library", version: "0.2.0")
 pub struct Args {
     @cli.Command(short: "c", long: "community", default: "public", help: "SNMPv2c community string")
     community: str,
-    @cli.Command(short: "v", long: "snmp-version", default: "2c", help: "SNMP version (only 2c in this release)")
+    @cli.Command(short: "v", long: "snmp-version", default: "2c", help: "SNMP version (2c or 3)")
     version: str,
     @cli.Command(short: "p", long: "port", default: "161", help: "UDP port")
     port: u16,
@@ -24,6 +24,20 @@ pub struct Args {
     get: bool,
     @cli.Command(long: "json", help: "Print JSON instead of net-snmp text")
     json: bool,
+    @cli.Command(short: "u", long: "user", default: "", help: "SNMPv3 USM user name")
+    user: str,
+    @cli.Command(short: "l", long: "level", default: "noAuthNoPriv", help: "SNMPv3 security level (noAuthNoPriv, authNoPriv, authPriv)")
+    level: str,
+    @cli.Command(short: "a", long: "auth-proto", default: "SHA", help: "SNMPv3 auth protocol (SHA, SHA-256, MD5)")
+    auth_proto: str,
+    @cli.Command(short: "A", long: "auth-pass", default: "", help: "SNMPv3 auth passphrase (or SNMP_AUTH_PASS)")
+    auth_pass: str,
+    @cli.Command(short: "x", long: "priv-proto", default: "AES", help: "SNMPv3 privacy protocol (AES)")
+    priv_proto: str,
+    @cli.Command(short: "X", long: "priv-pass", default: "", help: "SNMPv3 privacy passphrase (or SNMP_PRIV_PASS)")
+    priv_pass: str,
+    @cli.Command(long: "context", default: "", help: "SNMPv3 context name")
+    context: str,
     @cli.Command(positional: true, help: "Target host or IP address")
     host: str,
     @cli.Command(positional: true, help: "Root OID (default 1.3.6.1.2.1.1)")
@@ -34,7 +48,7 @@ pub struct Args {
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     try {
-        let parsed = cli.parse_versioned<bsnmpwalk.Args>("bsnmpwalk", "0.1.0", args)?
+        let parsed = cli.parse_versioned<bsnmpwalk.Args>("bsnmpwalk", "0.2.0", args)?
         run(parsed)?
     } catch {
         cli.Usage { message, usage: _, code, kind } => {
@@ -55,7 +69,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
 /// Runs one parsed command. Returns 0 on success.
 pub fn run(args: Args) -> u8 needs { std.sys.Host } fails { snmp.errors.Error } {
-    if args.version != "2c" {
+    if args.version != "2c" && args.version != "3" {
         fail snmp.errors.Error.UnsupportedVersion(0)
     }
     let root_text = args.root_oid ?? "1.3.6.1.2.1.1"
@@ -71,7 +85,7 @@ pub fn run(args: Args) -> u8 needs { std.sys.Host } fails { snmp.errors.Error } 
     }
     let started = std.sys.Clock.now()
     let outcome = provide { snmp.transport.Transport.Live() } {
-        let c = snmp.client.Client.new(target, args.community, opts)
+        let c = make_client(target, args, opts)?
         if args.get {
             let oids: Vec<snmp.oid.Oid> = []
             oids.push(root)
@@ -224,6 +238,70 @@ pub fn summary_line(count: u64, host: str, requests: u64, elapsed_ns: u64) -> st
     s
 }
 
+priv fn make_client(target: std.sys.SocketAddr, args: Args, opts: snmp.client.Options) -> snmp.client.Client needs { std.sys.Env } fails { snmp.errors.Error } {
+    if args.version == "2c" {
+        return snmp.client.Client.new(target, args.community, opts)
+    }
+    if args.user.len() == 0 {
+        fail snmp.errors.auth("SNMPv3 requires -u/--user")
+    }
+    let level = parse_level(args.level)?
+    let auth = parse_auth(args.auth_proto)?
+    let privp = parse_priv(args.priv_proto)?
+    let auth_pass = passphrase(args.auth_pass, "SNMP_AUTH_PASS")
+    let priv_pass = passphrase(args.priv_pass, "SNMP_PRIV_PASS")
+    if snmp.usm.Level.needs_auth(level) && auth_pass.len() == 0 {
+        fail snmp.errors.auth("SNMPv3 auth level requires -A/--auth-pass or SNMP_AUTH_PASS")
+    }
+    if snmp.usm.Level.needs_priv(level) && priv_pass.len() == 0 {
+        fail snmp.errors.priv_fail("SNMPv3 authPriv requires -X/--priv-pass or SNMP_PRIV_PASS")
+    }
+    snmp.client.Client.v3(target, args.user, level, auth, auth_pass, privp, priv_pass, args.context, opts)
+}
+
+priv fn passphrase(flag: str, env_name: str) -> str needs { std.sys.Env } {
+    if flag.len() > 0 {
+        return flag.clone()
+    }
+    std.sys.Env.var(env_name) ?? ""
+}
+
+/// Parses an SNMPv3 security level name.
+pub fn parse_level(text: str) -> snmp.usm.Level fails { snmp.errors.Error } {
+    if text == "noAuthNoPriv" || text == "noauth" {
+        return .NoAuthNoPriv
+    }
+    if text == "authNoPriv" || text == "auth" {
+        return .AuthNoPriv
+    }
+    if text == "authPriv" || text == "priv" {
+        return .AuthPriv
+    }
+    fail snmp.errors.auth("unknown SNMPv3 security level")
+}
+
+/// Parses an SNMPv3 authentication protocol name.
+pub fn parse_auth(text: str) -> snmp.usm.AuthProto fails { snmp.errors.Error } {
+    if text == "SHA" || text == "SHA-1" || text == "SHA1" {
+        return .Sha1
+    }
+    if text == "SHA-256" || text == "SHA256" {
+        return .Sha256
+    }
+    if text == "MD5" {
+        return .Md5
+    }
+    fail snmp.errors.auth("unknown SNMPv3 authentication protocol")
+}
+
+/// Parses an SNMPv3 privacy protocol name.
+pub fn parse_priv(text: str) -> snmp.usm.PrivProto fails { snmp.errors.Error } {
+    if text == "AES" || text == "AES-128" || text == "AES128" {
+        return .Aes128
+    }
+    fail snmp.errors.priv_fail("unknown SNMPv3 privacy protocol")
+}
+
 /// Human-readable error for stderr.
 pub fn error_text(err: snmp.errors.Error) -> str {
     match err {
@@ -269,7 +347,7 @@ pub fn error_text(err: snmp.errors.Error) -> str {
         .UnsupportedVersion { version } => {
             let s = "bsnmpwalk: unsupported SNMP version "
             s.push_i64(version)
-            s.push(" (only 2c is supported)")
+            s.push(" (supported versions: 2c, 3)")
             s
         },
         .WalkLoop { previous, next } => {
@@ -291,5 +369,15 @@ pub fn error_text(err: snmp.errors.Error) -> str {
         },
         .Community => "bsnmpwalk: community mismatch",
         .NotResponse => "bsnmpwalk: response was not a Response PDU",
+        .Auth { detail } => {
+            let s = "bsnmpwalk: auth: "
+            s.push(detail)
+            s
+        },
+        .Priv { detail } => {
+            let s = "bsnmpwalk: priv: "
+            s.push(detail)
+            s
+        },
     }
 }

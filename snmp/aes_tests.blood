@@ -1,0 +1,78 @@
+namespace snmp.aes
+
+test "AES-128 matches FIPS-197 Appendix B" {
+    let key = hex("2b7e151628aed2a6abf7158809cf4f3c")?
+    let plain = hex("3243f6a8885a308d313198a2e0370734")?
+    let got = encrypt_block(key, plain)?
+    assert to_hex(got) == "3925841d02dc09fbdc118597196a0b32"
+}
+
+test "AES-128 matches FIPS-197 Appendix C.1" {
+    let key = hex("000102030405060708090a0b0c0d0e0f")?
+    let plain = hex("00112233445566778899aabbccddeeff")?
+    let got = encrypt_block(key, plain)?
+    assert to_hex(got) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+}
+
+test "AES-128-CFB128 encrypts and decrypts a partial last block" {
+    let key = hex("2b7e151628aed2a6abf7158809cf4f3c")?
+    let iv = hex("00000001000000010000000000000001")?
+    let plain = hex("53636f7065645044552d746573742d706c61696e2121")?
+    let cipher = cfb128_encrypt(key, iv, plain)?
+    assert to_hex(cipher) == "b55cb9a4436f77dc9496ed8b951bc290ec4640961eb5"
+    let back = cfb128_decrypt(key, iv, cipher)?
+    assert to_hex(back) == to_hex(plain)
+}
+
+test "AES-128 rejects a short key" {
+    let bad = try encrypt_block([1, 2, 3], hex("00112233445566778899aabbccddeeff")?)
+    assert bad is .Err(_)
+}
+
+priv fn hex(text: str) -> Vec<u8> fails { snmp.errors.Error } {
+    if (text.len() % 2) != 0 {
+        fail snmp.errors.decode("odd hex length")
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(hex_byte(text.byte(i), text.byte(i + 1))?)
+        i += 2
+        continue
+    }
+    out
+}
+
+priv fn hex_byte(hi: u8, lo: u8) -> u8 fails { snmp.errors.Error } {
+    (nibble(hi)? << 4) | nibble(lo)?
+}
+
+priv fn nibble(b: u8) -> u8 fails { snmp.errors.Error } {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10
+    }
+    fail snmp.errors.decode("bad hex digit")
+}
+
+priv fn to_hex(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        push_hex_digit(mut out, digits, hi)
+        push_hex_digit(mut out, digits, lo)
+    }
+    out
+}
+
+priv fn push_hex_digit(mut out: str, digits: str, n: u8) {
+    let piece: view str = digits[n.to_u64()..n.to_u64() + 1]
+    out.push(piece)
+}

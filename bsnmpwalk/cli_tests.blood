@@ -67,6 +67,13 @@ test "in-process CLI walk against the live UDP mock responder" {
                 no_bulk: false,
                 get: false,
                 json: false,
+                user: "",
+                level: "noAuthNoPriv",
+                auth_proto: "SHA",
+                auth_pass: "",
+                priv_proto: "AES",
+                priv_pass: "",
+                context: "",
                 host: "127.0.0.1",
                 root_oid: .Some("1.3.6.1.2.1.1"),
             }
@@ -80,7 +87,22 @@ test "in-process CLI walk against the live UDP mock responder" {
 }
 
 priv fn parse_ok(args: Vec<str>) -> Args fails { cli.Usage } {
-    cli.parse_versioned<bsnmpwalk.Args>("bsnmpwalk", "0.1.0", args)?
+    cli.parse_versioned<bsnmpwalk.Args>("bsnmpwalk", "0.2.0", args)?
+}
+
+test "CLI parses SNMPv3 USM flags" {
+    let a = parse_ok(["-v", "3", "-u", "v3authprivsha", "-l", "authPriv", "-a", "SHA", "-A", "authpass1234", "-x", "AES", "-X", "privpass1234", "--context", "", "-p", "1161", "127.0.0.1"])?
+    assert a.version == "3"
+    assert a.user == "v3authprivsha"
+    assert a.level == "authPriv"
+    assert a.auth_proto == "SHA"
+    assert a.auth_pass == "authpass1234"
+    assert a.priv_proto == "AES"
+    assert a.priv_pass == "privpass1234"
+    assert a.port == 1161
+    assert parse_level("authPriv")? is .AuthPriv
+    assert parse_auth("SHA-256")? is .Sha256
+    assert parse_priv("AES")? is .Aes128
 }
 
 priv fn serve_system(raw: i32) needs { std.sys.Net, std.sys.Poll } {

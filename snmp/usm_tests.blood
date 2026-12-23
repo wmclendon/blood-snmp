@@ -1,0 +1,92 @@
+namespace snmp.usm
+
+test "RFC 3414 password-to-key and localization for MD5 and SHA-1" {
+    let engine = hex("000000000000000000000002")?
+    let md5_ku = password_to_key(.Md5, std.bytes.of_str("maplesyrup"))?
+    assert to_hex(md5_ku) == "9faf3283884e92834ebc9847d8edd963"
+    let md5_kul = localize(.Md5, md5_ku, engine)?
+    assert to_hex(md5_kul) == "526f5eed9fcce26f8964c2930787d82b"
+
+    let sha_ku = password_to_key(.Sha1, std.bytes.of_str("maplesyrup"))?
+    assert to_hex(sha_ku) == "9fb5cc0381497b3793528939ff788d5d79145211"
+    let sha_kul = localize(.Sha1, sha_ku, engine)?
+    assert to_hex(sha_kul) == "6695febc9288e36282235fc7151f128497b38f3f"
+}
+
+test "RFC 7860-style SHA-256 password-to-key and localization" {
+    let engine = hex("000000000000000000000002")?
+    let ku = password_to_key(.Sha256, std.bytes.of_str("maplesyrup"))?
+    assert to_hex(ku) == "ab51014d1e077f6017df2b12bee5f5aa72993177e9bb569c4dff5a4ca0b4afac"
+    let kul = localize(.Sha256, ku, engine)?
+    assert to_hex(kul) == "8982e0e549e866db361a6b625d84cccc11162d453ee8ce3a6445c2d6776f0f8b"
+}
+
+test "HMAC-MD5 matches RFC 2202 and USM truncation lengths" {
+    let key: Vec<u8> = []
+    for _i in 0..16 {
+        key.push(11)
+    }
+    let mac = hmac_md5(key, std.bytes.of_str("Hi There"))
+    assert to_hex(mac) == "9294727a3638bb1c13f48ef8158bfc9d"
+    assert mac_len(.Md5) == 12
+    assert mac_len(.Sha1) == 12
+    assert mac_len(.Sha256) == 24
+}
+
+test "HMAC-SHA-1-96 and HMAC-SHA-256-192 truncate the MAC" {
+    let sha_key = hex("6695febc9288e36282235fc7151f128497b38f3f")?
+    let msg = std.bytes.of_str("snmpv3-auth-sample")
+    let sha96 = auth_tag(.Sha1, sha_key, msg)?
+    assert sha96.len() == 12
+    assert to_hex(sha96) == "82067fcfd00c6532cda05f84"
+    assert verify_tag(.Sha1, sha_key, msg, sha96)?
+
+    let sha256_key = password_to_key(.Sha256, std.bytes.of_str("maplesyrup"))?
+    let sha192 = auth_tag(.Sha256, sha256_key, msg)?
+    assert sha192.len() == 24
+    assert to_hex(sha192) == "7345307a6cba5bc1a666ceebf1d64e272a89eca7a6a840c0"
+    let bad = try verify_tag(.Sha256, sha256_key, msg, sha96)
+    assert bad is .Ok(false) || bad is .Err(_)
+}
+
+priv fn hex(text: str) -> Vec<u8> fails { snmp.errors.Error } {
+    if (text.len() % 2) != 0 {
+        fail snmp.errors.decode("odd hex length")
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(hex_byte(text.byte(i), text.byte(i + 1))?)
+        i += 2
+        continue
+    }
+    out
+}
+
+priv fn hex_byte(hi: u8, lo: u8) -> u8 fails { snmp.errors.Error } {
+    (nibble(hi)? << 4) | nibble(lo)?
+}
+
+priv fn nibble(b: u8) -> u8 fails { snmp.errors.Error } {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    fail snmp.errors.decode("bad hex digit")
+}
+
+priv fn to_hex(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        let a: view str = digits[hi.to_u64()..hi.to_u64() + 1]
+        let c: view str = digits[lo.to_u64()..lo.to_u64() + 1]
+        out.push(a)
+        out.push(c)
+    }
+    out
+}

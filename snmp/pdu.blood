@@ -1,12 +1,13 @@
 namespace snmp.pdu
 
-/// SNMPv2c PDU kinds used by this client.
+/// SNMP PDU kinds used by this client.
 @derive(Copy, Eq, Show)
 pub enum Kind {
     Get
     GetNext
     Response
     GetBulk
+    Report
 }
 
 /// One `{ name, value }` variable binding.
@@ -58,6 +59,7 @@ pub fn kind_tag(k: Kind) -> u8 {
         .GetNext => snmp.ber.TAG_GET_NEXT,
         .Response => snmp.ber.TAG_RESPONSE,
         .GetBulk => snmp.ber.TAG_GET_BULK,
+        .Report => snmp.ber.TAG_REPORT,
     }
 }
 
@@ -68,6 +70,7 @@ pub fn kind_of(tag: u8) -> Kind fails { snmp.errors.Error } {
         161 => .GetNext,
         162 => .Response,
         165 => .GetBulk,
+        168 => .Report,
         _ => fail snmp.errors.decode("unsupported PDU tag"),
     }
 }

@@ -1,11 +1,11 @@
 namespace snmp.errors
 
-/// Recoverable failures from OID parsing, BER, SNMPv2c framing, transport, and walks.
+/// Recoverable failures from OID parsing, BER, SNMP framing, USM, transport, and walks.
 @derive(Eq, Show)
 pub enum Error {
     /// Dotted OID text was empty, malformed, or out of range.
     BadOid { text: str }
-    /// BER or SNMPv2c bytes were truncated, mistyped, or otherwise illegal.
+    /// BER or SNMP bytes were truncated, mistyped, or otherwise illegal.
     Decode { detail: str }
     /// Hostname resolution failed.
     Dns { host: str }
@@ -17,7 +17,7 @@ pub enum Error {
     Snmp { status: str, code: i64, index: u64 }
     /// A response request-id did not match the outstanding request.
     RequestId { expected: i64, got: i64 }
-    /// The peer spoke a version other than SNMPv2c.
+    /// The peer spoke a version other than the one requested.
     UnsupportedVersion { version: i64 }
     /// A walk response OID was not strictly greater than the previous OID.
     WalkLoop { previous: str, next: str }
@@ -27,6 +27,10 @@ pub enum Error {
     Community
     /// The datagram was not a Response PDU.
     NotResponse
+    /// SNMPv3 authentication, discovery, or USM Report failure.
+    Auth { detail: str }
+    /// SNMPv3 privacy / decryption failure.
+    Priv { detail: str }
 }
 
 /// Builds a decode error with `detail`.
@@ -37,4 +41,14 @@ pub fn decode(detail: str) -> Error {
 /// Builds a network error with `detail`.
 pub fn network(detail: str) -> Error {
     .Network(detail.clone())
+}
+
+/// Builds an authentication / USM error with `detail`.
+pub fn auth(detail: str) -> Error {
+    .Auth(detail.clone())
+}
+
+/// Builds a privacy error with `detail`.
+pub fn priv_fail(detail: str) -> Error {
+    .Priv(detail.clone())
 }
