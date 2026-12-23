@@ -2,7 +2,7 @@
 
 ## v0.1.0-alpha.1 — 2026-12-23
 
-Initial alpha for downstream consumers such as `bloodline`.
+Initial alpha of the SNMPv2c and SNMPv3 USM client library and `bsnmpwalk` CLI.
 
 - SNMPv2c client: GET, GETNEXT, GETBULK, walk, live UDP, and `bsnmpwalk`.
 - SNMPv3 USM: discovery, time sync, `noAuthNoPriv` / `authNoPriv` / `authPriv`, HMAC-MD5-96, HMAC-SHA-1-96, HMAC-SHA-256-192, AES-128-CFB.

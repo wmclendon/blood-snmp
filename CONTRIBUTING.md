@@ -1,6 +1,6 @@
 # Contributing
 
-This repository is private while the API settles. Keep changes focused and covered by tests.
+Keep changes focused and covered by tests.
 
 ## Setup
 

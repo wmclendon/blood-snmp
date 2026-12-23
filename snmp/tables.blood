@@ -1,6 +1,6 @@
 namespace snmp.tables
 
-// Well-known MIB roots used by crawlers such as bloodline.
+// Well-known MIB roots used by SNMP crawlers.
 
 /// MIB-II `system` (`1.3.6.1.2.1.1`).
 pub const SYSTEM: str = "1.3.6.1.2.1.1"
