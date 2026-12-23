@@ -1,0 +1,16 @@
+namespace snmp
+
+/// Package version for the pure-Blood SNMPv2c client library.
+pub const VERSION: str = "0.1.0"
+
+/// Default SNMPv2c UDP port.
+pub const DEFAULT_PORT: u16 = 161
+
+/// Default per-request timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 2000
+
+/// Default retransmissions after a timeout.
+pub const DEFAULT_RETRIES: u64 = 2
+
+/// Default GETBULK max-repetitions.
+pub const DEFAULT_MAX_REP: u64 = 25

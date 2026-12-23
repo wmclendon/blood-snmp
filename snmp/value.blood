@@ -1,0 +1,299 @@
+namespace snmp.value
+
+/// An SNMP varbind value, including v2c exceptions.
+pub enum Value {
+    Integer { n: i64 }
+    OctetString { bytes: Vec<u8> }
+    Null
+    Oid { oid: snmp.oid.Oid }
+    IpAddress { octets: Vec<u8> }
+    Counter32 { n: u64 }
+    Gauge32 { n: u64 }
+    TimeTicks { n: u64 }
+    Opaque { bytes: Vec<u8> }
+    Counter64 { n: u64 }
+    NoSuchObject
+    NoSuchInstance
+    EndOfMibView
+}
+
+/// True for the three SNMPv2c exception values.
+pub fn is_exception(v: Value) -> bool {
+    v is .NoSuchObject | .NoSuchInstance | .EndOfMibView
+}
+
+/// `net-snmp` type label, or the exception sentence used in place of a type.
+pub fn type_name(v: Value) -> str {
+    match v {
+        .Integer(_) => "INTEGER",
+        .OctetString(bytes) => if is_printable(bytes) { "STRING" } else { "Hex-STRING" },
+        .Null => "NULL",
+        .Oid(_) => "OID",
+        .IpAddress(_) => "IpAddress",
+        .Counter32(_) => "Counter32",
+        .Gauge32(_) => "Gauge32",
+        .TimeTicks(_) => "Timeticks",
+        .Opaque(_) => "Opaque",
+        .Counter64(_) => "Counter64",
+        .NoSuchObject => "No Such Object available on this agent at this OID",
+        .NoSuchInstance => "No Such Instance currently exists at this OID",
+        .EndOfMibView => "No more variables left in this MIB View",
+    }
+}
+
+/// True when every byte is printable ASCII (space through tilde) or empty.
+pub fn is_printable(bytes: Vec<u8>) -> bool {
+    for b in bytes {
+        if b < 32 || b > 126 {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats the value the way `net-snmp` prints it after `TYPE: `.
+pub fn format_value(v: Value) -> str {
+    match v {
+        .Integer(n) => {
+            let s = ""
+            s.push_i64(n)
+            s
+        },
+        .OctetString(bytes) => {
+            if is_printable(bytes) {
+                let s = "\""
+                if std.bytes.is_valid_utf8(bytes) {
+                    let text = std.bytes.to_str(bytes) ?? ""
+                    s.push(text)
+                }
+                s.push("\"")
+                s
+            } else {
+                hex_bytes(bytes)
+            }
+        },
+        .Null => "NULL",
+        .Oid(oid) => snmp.oid.format(oid, true),
+        .IpAddress(octets) => format_ip(octets),
+        .Counter32(n) => u_text(n),
+        .Gauge32(n) => u_text(n),
+        .TimeTicks(n) => format_ticks(n),
+        .Opaque(bytes) => hex_bytes(bytes),
+        .Counter64(n) => u_text(n),
+        .NoSuchObject => "",
+        .NoSuchInstance => "",
+        .EndOfMibView => "",
+    }
+}
+
+/// One `net-snmp`-style line: `.oid = TYPE: VALUE`.
+pub fn format_line(oid: snmp.oid.Oid, v: Value) -> str {
+    let line = snmp.oid.format(oid, true)
+    line.push(" = ")
+    if is_exception(v) {
+        line.push(type_name(v))
+        return line
+    }
+    line.push(type_name(v))
+    line.push(": ")
+    line.push(format_value(v))
+    line
+}
+
+priv fn u_text(n: u64) -> str {
+    let s = ""
+    s.push_u64(n)
+    s
+}
+
+priv fn format_ip(octets: Vec<u8>) -> str {
+    if octets.len() != 4 {
+        return hex_bytes(octets)
+    }
+    let s = ""
+    s.push_u64(octets[0].to_u64())
+    s.push(".")
+    s.push_u64(octets[1].to_u64())
+    s.push(".")
+    s.push_u64(octets[2].to_u64())
+    s.push(".")
+    s.push_u64(octets[3].to_u64())
+    s
+}
+
+priv fn format_ticks(n: u64) -> str {
+    let hundredths = n % 100
+    let total_secs = n / 100
+    let secs = total_secs % 60
+    let total_mins = total_secs / 60
+    let mins = total_mins % 60
+    let total_hours = total_mins / 60
+    let hours = total_hours % 24
+    let days = total_hours / 24
+    let s = "("
+    s.push_u64(n)
+    s.push(") ")
+    if days > 0 {
+        s.push_u64(days)
+        s.push("d ")
+    }
+    s.push_u64(hours)
+    s.push(":")
+    if mins < 10 {
+        s.push("0")
+    }
+    s.push_u64(mins)
+    s.push(":")
+    if secs < 10 {
+        s.push("0")
+    }
+    s.push_u64(secs)
+    s.push(".")
+    if hundredths < 10 {
+        s.push("0")
+    }
+    s.push_u64(hundredths)
+    s
+}
+
+/// Space-separated uppercase hex, matching `net-snmp` Hex-STRING.
+pub fn hex_bytes(bytes: Vec<u8>) -> str {
+    let s = ""
+    for i in 0..bytes.len() {
+        if i > 0 {
+            s.push(" ")
+        }
+        let b = bytes[i]
+        push_byte_hex(mut s, b)
+    }
+    s
+}
+
+priv fn push_byte_hex(mut s: str, b: u8) {
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    push_hex_nibble(mut s, hi)
+    push_hex_nibble(mut s, lo)
+}
+
+priv fn push_hex_nibble(mut s: str, n: u8) {
+    if n < 10 {
+        push_ascii_digit(mut s, "0123456789", n)
+    } else {
+        push_ascii_digit(mut s, "ABCDEF", n - 10)
+    }
+}
+
+priv fn push_ascii_digit(mut s: str, alphabet: str, idx: u8) {
+    let i = idx.to_u64()
+    if i < alphabet.len() {
+        let piece: view str = alphabet[i..i + 1]
+        s.push(piece)
+    }
+}
+
+/// Encodes a value as a BER TLV.
+pub fn encode(mut out: std.bytes.Bytes, v: Value) fails { snmp.errors.Error } {
+    match v {
+        .Integer(n) => snmp.ber.encode_integer(mut out, n)?,
+        .OctetString(bytes) => snmp.ber.encode_octet_string(mut out, bytes)?,
+        .Null => snmp.ber.encode_null(mut out)?,
+        .Oid(oid) => snmp.ber.encode_oid(mut out, oid)?,
+        .IpAddress(octets) => {
+            if octets.len() != 4 {
+                fail snmp.errors.decode("IpAddress must be 4 octets")
+            }
+            snmp.ber.write_tlv(mut out, snmp.ber.TAG_IPADDRESS, octets)?
+        },
+        .Counter32(n) => snmp.ber.encode_unsigned(mut out, snmp.ber.TAG_COUNTER32, n)?,
+        .Gauge32(n) => snmp.ber.encode_unsigned(mut out, snmp.ber.TAG_GAUGE32, n)?,
+        .TimeTicks(n) => snmp.ber.encode_unsigned(mut out, snmp.ber.TAG_TIMETICKS, n)?,
+        .Opaque(bytes) => snmp.ber.write_tlv(mut out, snmp.ber.TAG_OPAQUE, bytes)?,
+        .Counter64(n) => snmp.ber.encode_unsigned(mut out, snmp.ber.TAG_COUNTER64, n)?,
+        .NoSuchObject => snmp.ber.write_tlv(mut out, snmp.ber.TAG_NO_SUCH_OBJECT, b"")?,
+        .NoSuchInstance => snmp.ber.write_tlv(mut out, snmp.ber.TAG_NO_SUCH_INSTANCE, b"")?,
+        .EndOfMibView => snmp.ber.write_tlv(mut out, snmp.ber.TAG_END_OF_MIB_VIEW, b"")?,
+    }
+}
+
+/// Decodes one value TLV at `at`. Returns `(value, next_offset)`.
+pub fn decode(data: [u8], at: u64, end: u64) -> (Value, u64) fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, at, end)?
+    let start = at + h.header_len
+    let next = start + h.content_len
+    match h.tag {
+        2 => {
+            let n = snmp.ber.decode_signed(data, start, h.content_len)?
+            (.Integer(n), next)
+        },
+        4 => {
+            let bytes = snmp.ber.copy_bytes(data, start, h.content_len)?
+            (.OctetString(bytes), next)
+        },
+        5 => {
+            if h.content_len != 0 {
+                fail snmp.errors.decode("NULL with contents")
+            }
+            (.Null, next)
+        },
+        6 => {
+            let pair = snmp.oid.decode_contents(data, start, next)?
+            (.Oid(pair.0), next)
+        },
+        64 => {
+            if h.content_len != 4 {
+                fail snmp.errors.decode("IpAddress must be 4 octets")
+            }
+            let bytes = snmp.ber.copy_bytes(data, start, h.content_len)?
+            (.IpAddress(bytes), next)
+        },
+        65 => {
+            let n = snmp.ber.decode_unsigned_contents(data, start, h.content_len)?
+            if n > std.u32.MAX.to_u64() {
+                fail snmp.errors.decode("Counter32 overflow")
+            }
+            (.Counter32(n), next)
+        },
+        66 => {
+            let n = snmp.ber.decode_unsigned_contents(data, start, h.content_len)?
+            if n > std.u32.MAX.to_u64() {
+                fail snmp.errors.decode("Gauge32 overflow")
+            }
+            (.Gauge32(n), next)
+        },
+        67 => {
+            let n = snmp.ber.decode_unsigned_contents(data, start, h.content_len)?
+            if n > std.u32.MAX.to_u64() {
+                fail snmp.errors.decode("TimeTicks overflow")
+            }
+            (.TimeTicks(n), next)
+        },
+        68 => {
+            let bytes = snmp.ber.copy_bytes(data, start, h.content_len)?
+            (.Opaque(bytes), next)
+        },
+        70 => {
+            let n = snmp.ber.decode_unsigned_contents(data, start, h.content_len)?
+            (.Counter64(n), next)
+        },
+        128 => {
+            if h.content_len != 0 {
+                fail snmp.errors.decode("NoSuchObject with contents")
+            }
+            (.NoSuchObject, next)
+        },
+        129 => {
+            if h.content_len != 0 {
+                fail snmp.errors.decode("NoSuchInstance with contents")
+            }
+            (.NoSuchInstance, next)
+        },
+        130 => {
+            if h.content_len != 0 {
+                fail snmp.errors.decode("EndOfMibView with contents")
+            }
+            (.EndOfMibView, next)
+        },
+        _ => fail snmp.errors.decode("unsupported SNMP value tag"),
+    }
+}

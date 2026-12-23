@@ -1,0 +1,73 @@
+namespace snmp.pdu
+
+test "GET request encodes and decodes" {
+    let oids: Vec<snmp.oid.Oid> = []
+    oids.push(sample_oid()?)
+    let p = request(.Get, 42, oids, 0, 0)
+    let msg = snmp.v2c.request("public", move p)
+    let bytes = snmp.v2c.encode(msg)?
+    assert bytes.len() > 10
+    let decoded = snmp.v2c.decode(bytes)?
+    assert decoded.version == 1
+    assert decoded.pdu.kind is .Get
+    assert decoded.pdu.request_id == 42
+    assert decoded.pdu.varbinds.len() == 1
+    assert snmp.oid.format(decoded.pdu.varbinds[0].oid, false) == "1.3.6.1.2.1.1.1.0"
+}
+
+test "GETNEXT GETBULK and RESPONSE tags round trip" {
+    let oids: Vec<snmp.oid.Oid> = []
+    oids.push(sample_oid()?)
+    let next_oids: Vec<snmp.oid.Oid> = []
+    next_oids.push(sample_oid()?)
+    let next = snmp.v2c.decode(snmp.v2c.encode(snmp.v2c.request("public", request(.GetNext, 7, next_oids, 0, 0)))?)?
+    assert next.pdu.kind is .GetNext
+    let bulk = snmp.v2c.decode(snmp.v2c.encode(snmp.v2c.request("public", request(.GetBulk, 8, oids, 0, 25)))?)?
+    assert bulk.pdu.kind is .GetBulk
+    assert bulk.pdu.error_status == 0
+    assert bulk.pdu.error_index == 25
+}
+
+test "response with exception and error-status round trips" {
+    let vbs: Vec<Varbind> = []
+    vbs.push(Varbind { oid: sample_oid()?, value: .NoSuchObject })
+    let p = Pdu { kind: .Response, request_id: 7, error_status: 2, error_index: 1, varbinds: vbs }
+    let msg = snmp.v2c.request("public", move p)
+    let bytes = snmp.v2c.encode(msg)?
+    let decoded = snmp.v2c.decode(bytes)?
+    assert decoded.pdu.kind is .Response
+    assert decoded.pdu.error_status == 2
+    assert decoded.pdu.error_index == 1
+    assert decoded.pdu.varbinds[0].value is .NoSuchObject
+    assert status_name(2) == "noSuchName"
+}
+
+test "SNMPv1 version is reported as unsupported" {
+    let oids: Vec<snmp.oid.Oid> = []
+    oids.push(sample_oid()?)
+    let p = request(.Get, 1, oids, 0, 0)
+    let msg = snmp.v2c.Message { version: 0, community: std.bytes.of_str("public"), pdu: p }
+    let bytes = snmp.v2c.encode(msg)?
+    let decoded = try snmp.v2c.decode(bytes)
+    assert decoded is .Err(_)
+    if decoded is .Err(err) {
+        assert err is .UnsupportedVersion(_)
+    }
+}
+
+test "truncated message returns a decode error" {
+    let decoded = try snmp.v2c.decode([48, 5, 2])
+    assert decoded is .Err(_)
+}
+
+test "value formatting matches net-snmp labels" {
+    let ticks = snmp.value.Value.TimeTicks(123456)
+    assert snmp.value.type_name(ticks) == "Timeticks"
+    assert snmp.value.format_value(ticks) == "(123456) 0:20:34.56"
+    let text = snmp.value.Value.OctetString(std.bytes.of_str("MockOS 1.0"))
+    assert snmp.value.format_line(sample_oid()?, text) == ".1.3.6.1.2.1.1.1.0 = STRING: \"MockOS 1.0\""
+}
+
+priv fn sample_oid() -> snmp.oid.Oid fails { snmp.errors.Error } {
+    snmp.oid.parse("1.3.6.1.2.1.1.1.0")?
+}

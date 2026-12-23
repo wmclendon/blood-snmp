@@ -1,0 +1,8 @@
+Package {
+    name: "bsnmpwalk"
+    version: "0.1.0"
+    entry: "bsnmpwalk.main"
+    deps: [
+        Dep { name: "snmp", source: .Path { path: "../snmp" } }
+    ]
+}

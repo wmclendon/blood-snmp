@@ -1,0 +1,60 @@
+namespace snmp.oid
+
+test "parse and format round trip with and without leading dot" {
+    let a = parse("1.3.6.1.2.1.1")?
+    let b = parse(".1.3.6.1.2.1.1")?
+    assert a.arcs.len() == 7
+    assert b.arcs.len() == 7
+    assert format(a, false) == "1.3.6.1.2.1.1"
+    assert format(a, true) == ".1.3.6.1.2.1.1"
+    assert format(b, false) == "1.3.6.1.2.1.1"
+}
+
+test "reject invalid OID text" {
+    assert parse_fails("")
+    assert parse_fails(".")
+    assert parse_fails("1")
+    assert parse_fails("1.")
+    assert parse_fails("1..2")
+    assert parse_fails("1.a.2")
+    assert parse_fails("3.1")
+    assert parse_fails("1.40")
+    assert parse_fails("0.40")
+}
+
+test "prefix and lexicographic ordering" {
+    let sys = parse("1.3.6.1.2.1.1")?
+    let descr = parse("1.3.6.1.2.1.1.1.0")?
+    let ifname9 = parse("1.3.6.1.2.1.2.2.1.2.9")?
+    let ifname10 = parse("1.3.6.1.2.1.2.2.1.2.10")?
+    assert is_prefix_of(sys, descr)
+    assert !is_prefix_of(descr, sys)
+    assert cmp(ifname9, ifname10) is .Less
+    assert less(ifname9, ifname10)
+    assert cmp(sys, sys) is .Equal
+}
+
+test "BER OID multi-byte subidentifiers round trip" {
+    let o = parse("1.3.6.1.4.1.8072.3.2.10")?
+    let buf = std.bytes.Bytes.new()
+    encode_contents(o, mut buf)?
+    let pair = decode_contents(buf, 0, buf.len())?
+    assert format(pair.0, false) == "1.3.6.1.4.1.8072.3.2.10"
+}
+
+test "reject unterminated and overlong OID encodings" {
+    let truncated: Vec<u8> = [43, 6, 1, 128]
+    let overlong: Vec<u8> = [43, 128]
+    assert decode_fails(truncated)
+    assert decode_fails(overlong)
+}
+
+priv fn parse_fails(text: str) -> bool {
+    let parsed = try parse(text)
+    parsed is .Err(_)
+}
+
+priv fn decode_fails(data: Vec<u8>) -> bool {
+    let decoded = try decode_contents(data, 0, data.len())
+    decoded is .Err(_)
+}

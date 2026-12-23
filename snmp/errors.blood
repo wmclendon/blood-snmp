@@ -1,0 +1,40 @@
+namespace snmp.errors
+
+/// Recoverable failures from OID parsing, BER, SNMPv2c framing, transport, and walks.
+@derive(Eq, Show)
+pub enum Error {
+    /// Dotted OID text was empty, malformed, or out of range.
+    BadOid { text: str }
+    /// BER or SNMPv2c bytes were truncated, mistyped, or otherwise illegal.
+    Decode { detail: str }
+    /// Hostname resolution failed.
+    Dns { host: str }
+    /// Socket, poll, or other network I/O failed.
+    Network { detail: str }
+    /// No matching response arrived after the configured attempts.
+    Timeout { attempts: u64, target: str }
+    /// The agent answered with a non-zero SNMP error-status.
+    Snmp { status: str, code: i64, index: u64 }
+    /// A response request-id did not match the outstanding request.
+    RequestId { expected: i64, got: i64 }
+    /// The peer spoke a version other than SNMPv2c.
+    UnsupportedVersion { version: i64 }
+    /// A walk response OID was not strictly greater than the previous OID.
+    WalkLoop { previous: str, next: str }
+    /// A walk hit the configured `max_results` safety cap.
+    TooManyResults { max: u64 }
+    /// The response community string did not match the request.
+    Community
+    /// The datagram was not a Response PDU.
+    NotResponse
+}
+
+/// Builds a decode error with `detail`.
+pub fn decode(detail: str) -> Error {
+    .Decode(detail.clone())
+}
+
+/// Builds a network error with `detail`.
+pub fn network(detail: str) -> Error {
+    .Network(detail.clone())
+}

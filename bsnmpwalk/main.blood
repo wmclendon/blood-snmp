@@ -1,0 +1,295 @@
+namespace bsnmpwalk
+
+/// `bsnmpwalk` command-line flags.
+@derive(cli.Command)
+@cli.Command(name: "bsnmpwalk", about: "Walk or get SNMP OIDs using the pure-Blood snmp library", version: "0.1.0")
+pub struct Args {
+    @cli.Command(short: "c", long: "community", default: "public", help: "SNMPv2c community string")
+    community: str,
+    @cli.Command(short: "v", long: "snmp-version", default: "2c", help: "SNMP version (only 2c in this release)")
+    version: str,
+    @cli.Command(short: "p", long: "port", default: "161", help: "UDP port")
+    port: u16,
+    @cli.Command(short: "t", long: "timeout", default: "2000", help: "Per-request timeout in milliseconds")
+    timeout_ms: u64,
+    @cli.Command(short: "r", long: "retries", default: "2", help: "Retransmissions after a timeout")
+    retries: u64,
+    @cli.Command(long: "max-rep", default: "25", help: "GETBULK max-repetitions")
+    max_rep: u64,
+    @cli.Command(long: "bulk", help: "Use GETBULK walking (default)")
+    bulk: bool,
+    @cli.Command(long: "no-bulk", help: "Force GETNEXT walking")
+    no_bulk: bool,
+    @cli.Command(long: "get", help: "GET the given OID instead of walking")
+    get: bool,
+    @cli.Command(long: "json", help: "Print JSON instead of net-snmp text")
+    json: bool,
+    @cli.Command(positional: true, help: "Target host or IP address")
+    host: str,
+    @cli.Command(positional: true, help: "Root OID (default 1.3.6.1.2.1.1)")
+    root_oid: Option<str>,
+}
+
+/// Program entry: parse argv, run the walk or get, and return the exit status.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    try {
+        let parsed = cli.parse_versioned<bsnmpwalk.Args>("bsnmpwalk", "0.1.0", args)?
+        run(parsed)?
+    } catch {
+        cli.Usage { message, usage: _, code, kind } => {
+            if code == 0 {
+                std.sys.Stdio.write_out(message) ?? ()
+                0
+            } else {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        },
+        err => {
+            std.sys.Stdio.eprintln(error_text(err))
+            1
+        },
+    }
+}
+
+/// Runs one parsed command. Returns 0 on success.
+pub fn run(args: Args) -> u8 needs { std.sys.Host } fails { snmp.errors.Error } {
+    if args.version != "2c" {
+        fail snmp.errors.Error.UnsupportedVersion(0)
+    }
+    let root_text = args.root_oid ?? "1.3.6.1.2.1.1"
+    let root = snmp.oid.parse(root_text)?
+    let target = snmp.udp.resolve(args.host, args.port)?
+    let use_bulk = !args.no_bulk
+    let opts = snmp.client.Options {
+        timeout_ms: args.timeout_ms,
+        retries: args.retries,
+        use_bulk: use_bulk,
+        max_rep: args.max_rep,
+        max_results: 10000,
+    }
+    let started = std.sys.Clock.now()
+    let outcome = provide { snmp.transport.Transport.Live() } {
+        let c = snmp.client.Client.new(target, args.community, opts)
+        if args.get {
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(root)
+            let vbs = snmp.client.get(mut c, oids)?
+            snmp.client.Walk { varbinds: vbs, requests: c.requests }
+        } else {
+            snmp.client.walk(mut c, root)?
+        }
+    }
+    let elapsed_ns = std.sys.Clock.now() - started
+    print_results(outcome.varbinds, args.json)?
+    let summary = summary_line(outcome.varbinds.len(), args.host, outcome.requests, elapsed_ns)
+    std.sys.Stdio.eprintln(summary)
+    0
+}
+
+priv fn print_results(vbs: Vec<snmp.pdu.Varbind>, json: bool) -> u8 needs { std.sys.Stdio } fails { snmp.errors.Error } {
+    if json {
+        let text = json_array(vbs)
+        try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => fail snmp.errors.network("stdout") }
+        try { std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => fail snmp.errors.network("stdout") }
+        return 0
+    }
+    for vb in vbs {
+        let line = snmp.value.format_line(vb.oid, snmp.mock.clone_value(vb.value))
+        line.push("\n")
+        try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => fail snmp.errors.network("stdout") }
+    }
+    0
+}
+
+/// JSON array of `{oid, type, value}` objects.
+pub fn json_array(vbs: Vec<snmp.pdu.Varbind>) -> str {
+    let out = "["
+    for i in 0..vbs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(json_one(vbs[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn json_one(vb: snmp.pdu.Varbind) -> str {
+    let o = "{\"oid\":\""
+    o.push(snmp.oid.format(vb.oid, true))
+    o.push("\",\"type\":\"")
+    o.push(json_escape(snmp.value.type_name(vb.value)))
+    o.push("\",\"value\":")
+    o.push(json_value(vb.value))
+    o.push("}")
+    o
+}
+
+priv fn json_value(v: snmp.value.Value) -> str {
+    match v {
+        .Integer(n) => i_text(n),
+        .Counter32(n) => u_text(n),
+        .Gauge32(n) => u_text(n),
+        .TimeTicks(n) => u_text(n),
+        .Counter64(n) => u_text(n),
+        .OctetString(bytes) => json_bytes(bytes),
+        .Opaque(bytes) => json_bytes(bytes),
+        .Oid(oid) => quoted(snmp.oid.format(oid, true)),
+        .IpAddress(octets) => quoted(snmp.value.format_value(.IpAddress(octets.clone()))),
+        .Null => "null",
+        .NoSuchObject => "null",
+        .NoSuchInstance => "null",
+        .EndOfMibView => "null",
+    }
+}
+
+priv fn json_bytes(bytes: Vec<u8>) -> str {
+    if snmp.value.is_printable(bytes) && std.bytes.is_valid_utf8(bytes) {
+        let text = std.bytes.to_str(bytes) ?? ""
+        let o = "{\"encoding\":\"text\",\"text\":"
+        o.push(quoted(text))
+        o.push("}")
+        o
+    } else {
+        let o = "{\"encoding\":\"hex\",\"hex\":\""
+        o.push(snmp.value.hex_bytes(bytes))
+        o.push("\"}")
+        o
+    }
+}
+
+priv fn quoted(s: str) -> str {
+    let o = "\""
+    o.push(json_escape(s))
+    o.push("\"")
+    o
+}
+
+priv fn json_escape(s: str) -> str {
+    let o = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            o.push("\\\"")
+        } else if b == '\\' {
+            o.push("\\\\")
+        } else if b == '\n' {
+            o.push("\\n")
+        } else if b < 32 {
+            o.push("?")
+        } else {
+            let piece: view str = s[i..i + 1]
+            o.push(piece)
+        }
+    }
+    o
+}
+
+priv fn i_text(n: i64) -> str {
+    let s = ""
+    s.push_i64(n)
+    s
+}
+
+priv fn u_text(n: u64) -> str {
+    let s = ""
+    s.push_u64(n)
+    s
+}
+
+/// Stderr summary line after a successful walk or get.
+pub fn summary_line(count: u64, host: str, requests: u64, elapsed_ns: u64) -> str {
+    let ms = elapsed_ns / 1000000
+    let frac = (elapsed_ns / 10000000) % 100
+    let s = "bsnmpwalk: "
+    s.push_u64(count)
+    s.push(" objects from ")
+    s.push(host)
+    s.push(" in ")
+    s.push_u64(requests)
+    s.push(" requests, ")
+    s.push_u64(ms / 1000)
+    s.push(".")
+    if (ms % 1000) < 100 {
+        s.push("0")
+    }
+    if (ms % 1000) < 10 {
+        s.push("0")
+    }
+    s.push_u64(ms % 1000)
+    s.push("s")
+    let _ = frac
+    s
+}
+
+/// Human-readable error for stderr.
+pub fn error_text(err: snmp.errors.Error) -> str {
+    match err {
+        .Timeout { attempts, target } => {
+            let s = "bsnmpwalk: timeout: no response from "
+            s.push(target)
+            s.push(" after ")
+            s.push_u64(attempts)
+            s.push(" attempts")
+            s
+        },
+        .Dns { host } => {
+            let s = "bsnmpwalk: dns: cannot resolve "
+            s.push(host)
+            s
+        },
+        .Network { detail } => {
+            let s = "bsnmpwalk: network: "
+            s.push(detail)
+            s
+        },
+        .Decode { detail } => {
+            let s = "bsnmpwalk: decode: "
+            s.push(detail)
+            s
+        },
+        .Snmp { status, code, index } => {
+            let s = "bsnmpwalk: snmp error "
+            s.push(status)
+            s.push(" (")
+            s.push_i64(code)
+            s.push(") at index ")
+            s.push_u64(index)
+            s
+        },
+        .RequestId { expected, got } => {
+            let s = "bsnmpwalk: request-id mismatch: expected "
+            s.push_i64(expected)
+            s.push(" got ")
+            s.push_i64(got)
+            s
+        },
+        .UnsupportedVersion { version } => {
+            let s = "bsnmpwalk: unsupported SNMP version "
+            s.push_i64(version)
+            s.push(" (only 2c is supported)")
+            s
+        },
+        .WalkLoop { previous, next } => {
+            let s = "bsnmpwalk: walk loop: "
+            s.push(next)
+            s.push(" is not after ")
+            s.push(previous)
+            s
+        },
+        .TooManyResults { max } => {
+            let s = "bsnmpwalk: walk exceeded max results "
+            s.push_u64(max)
+            s
+        },
+        .BadOid { text } => {
+            let s = "bsnmpwalk: bad OID "
+            s.push(text)
+            s
+        },
+        .Community => "bsnmpwalk: community mismatch",
+        .NotResponse => "bsnmpwalk: response was not a Response PDU",
+    }
+}

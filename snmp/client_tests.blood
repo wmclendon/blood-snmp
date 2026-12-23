@@ -1,0 +1,253 @@
+namespace snmp.client
+
+test "GET succeeds against the fake transport" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(snmp.mock.system_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = sample_client()
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(sysdescr()?)
+            get(mut c, oids)?
+        }
+    }
+    release_agent(move agent)
+    let vbs = got?
+    assert vbs.len() == 1
+    assert vbs[0].value is .OctetString(_)
+    assert snmp.value.format_value(snmp.mock.clone_value(vbs[0].value)) == "\"MockOS 1.0\""
+}
+
+test "GET reports NoSuchObject for a missing OID" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(snmp.mock.system_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = sample_client()
+            let missing = snmp.oid.parse("1.3.6.1.2.1.1.99.0")?
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(missing)
+            get(mut c, oids)?
+        }
+    }
+    release_agent(move agent)
+    let vbs = got?
+    assert vbs.len() == 1
+    assert vbs[0].value is .NoSuchObject
+}
+
+test "timeout then success on retry" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.drop_left = 1
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 50, retries: 2, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = Client.new(target(), "public", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(sysdescr()?)
+            let vbs = get(mut c, oids)?
+            (vbs.len(), c.requests)
+        }
+    }
+    release_agent(move agent)
+    let pair = got?
+    assert pair.0 == 1
+    assert pair.1 == 2
+}
+
+test "timeout after all retries" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.never_reply = true
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 20, retries: 2, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = Client.new(target(), "public", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(sysdescr()?)
+            let outcome = try get(mut c, oids)
+            (outcome, c.requests)
+        }
+    }
+    release_agent(move agent)
+    let pair = got?
+    assert pair.0 is .Err(_)
+    if pair.0 is .Err(err) {
+        assert err is .Timeout { .. }
+    }
+    assert pair.1 == 3
+}
+
+test "malformed reply is retried and then times out" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.malformed = true
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 20, retries: 1, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = Client.new(target(), "public", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(sysdescr()?)
+            try get(mut c, oids)
+        }
+    }
+    release_agent(move agent)
+    let outcome = got?
+    assert outcome is .Err(_)
+    if outcome is .Err(err) {
+        assert err is .Timeout { .. }
+    }
+}
+
+test "wrong request-id is reported after retries" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.wrong_id = true
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 20, retries: 1, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = Client.new(target(), "public", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(sysdescr()?)
+            try get(mut c, oids)
+        }
+    }
+    release_agent(move agent)
+    let outcome = got?
+    assert outcome is .Err(_)
+    if outcome is .Err(err) {
+        assert err is .RequestId { .. }
+    }
+}
+
+test "walk with GETBULK returns the system subtree" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(snmp.mock.system_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = sample_client()
+            walk(mut c, system_root()?)?
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.varbinds.len() == 7
+    assert snmp.oid.format(result.varbinds[0].oid, false) == "1.3.6.1.2.1.1.1.0"
+    assert snmp.value.format_line(result.varbinds[2].oid, snmp.mock.clone_value(result.varbinds[2].value)) == ".1.3.6.1.2.1.1.3.0 = Timeticks: (123456) 0:20:34.56"
+}
+
+test "walk with GETNEXT returns the system subtree" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(snmp.mock.system_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 2000, retries: 2, use_bulk: false, max_rep: 25, max_results: 100 }
+            let c = Client.new(target(), "public", opts)
+            walk(mut c, system_root()?)?
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.varbinds.len() == 7
+    assert result.requests == 8
+}
+
+test "GETBULK tooBig falls back to a smaller repetition count" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.too_big_over = 4
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 2000, retries: 2, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = Client.new(target(), "public", opts)
+            walk(mut c, system_root()?)?
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.varbinds.len() == 7
+}
+
+test "GETBULK agent error falls back to GETNEXT" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.reject_bulk = true
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = sample_client()
+            walk(mut c, system_root()?)?
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.varbinds.len() == 7
+}
+
+test "non-monotonic agent trips the walk loop guard" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.non_monotonic = true
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 2000, retries: 0, use_bulk: false, max_rep: 25, max_results: 100 }
+            let c = Client.new(target(), "public", opts)
+            try walk(mut c, system_root()?)
+        }
+    }
+    release_agent(move agent)
+    let walked = got?
+    assert walked is .Err(_)
+    if walked is .Err(err) {
+        assert err is .WalkLoop { .. }
+    }
+}
+
+test "max_results cap stops a walk" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(snmp.mock.system_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 2000, retries: 2, use_bulk: false, max_rep: 25, max_results: 3 }
+            let c = Client.new(target(), "public", opts)
+            try walk(mut c, system_root()?)
+        }
+    }
+    release_agent(move agent)
+    let walked = got?
+    assert walked is .Err(_)
+    if walked is .Err(err) {
+        assert err is .TooManyResults { .. }
+    }
+}
+
+test "walk stops on EndOfMibView" {
+    let mib: Vec<snmp.pdu.Varbind> = []
+    mib.push(snmp.pdu.Varbind { oid: snmp.oid.Oid.from_arcs([1, 3, 6, 1, 2, 1, 1, 1, 0]), value: .OctetString(std.bytes.of_str("MockOS 1.0")) })
+    mib.push(snmp.pdu.Varbind { oid: snmp.oid.Oid.from_arcs([1, 3, 6, 1, 2, 1, 1, 2, 0]), value: .EndOfMibView })
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(move mib))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = sample_client()
+            walk(mut c, system_root()?)?
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.varbinds.len() == 1
+}
+
+priv fn release_agent(move state: Shared<Mutex<snmp.transport.Agent>>) {
+    Shared.release_mutex(move state)
+}
+
+priv fn sample_client() -> Client {
+    Client.new(target(), "public", Options.default())
+}
+
+priv fn sysdescr() -> snmp.oid.Oid fails { snmp.errors.Error } {
+    snmp.oid.parse("1.3.6.1.2.1.1.1.0")?
+}
+
+priv fn system_root() -> snmp.oid.Oid fails { snmp.errors.Error } {
+    snmp.oid.parse("1.3.6.1.2.1.1")?
+}
+
+priv fn target() -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(161)
+}

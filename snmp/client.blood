@@ -1,0 +1,207 @@
+namespace snmp.client
+
+/// Per-client timeouts, retries, and walk policy.
+@derive(Copy)
+pub struct Options {
+    pub timeout_ms: u64 = 2000,
+    pub retries: u64 = 2,
+    pub use_bulk: bool = true,
+    pub max_rep: u64 = 25,
+    pub max_results: u64 = 10000,
+}
+
+/// Result of a finished walk, including how many requests were sent.
+pub struct Walk {
+    pub varbinds: Vec<snmp.pdu.Varbind>,
+    pub requests: u64,
+}
+
+/// SNMPv2c client bound to one target and community.
+pub struct Client {
+    pub target: std.sys.SocketAddr,
+    pub community: str,
+    pub options: Options,
+    pub next_id: i64,
+    pub requests: u64,
+}
+
+/// Default options matching `bsnmpwalk`.
+pub fn Options.default() -> Options {
+    Options { timeout_ms: 2000, retries: 2, use_bulk: true, max_rep: 25, max_results: 10000 }
+}
+
+/// Builds a client. Request ids start at 1.
+pub fn Client.new(target: std.sys.SocketAddr, community: str, options: Options) -> Client {
+    Client { target: target, community: community.clone(), options: options, next_id: 1, requests: 0 }
+}
+
+/// GET of one or more OIDs.
+pub fn get(mut c: Client, oids: Vec<snmp.oid.Oid>) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let pdu = snmp.pdu.request(.Get, take_id(mut c), oids, 0, 0)
+    let resp = exchange_pdu(mut c, pdu)?
+    finish_response(move resp)?
+}
+
+/// GETNEXT of one or more OIDs.
+pub fn get_next(mut c: Client, oids: Vec<snmp.oid.Oid>) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let pdu = snmp.pdu.request(.GetNext, take_id(mut c), oids, 0, 0)
+    let resp = exchange_pdu(mut c, pdu)?
+    finish_response(move resp)?
+}
+
+/// GETBULK. `non_repeaters` and `max_repetitions` occupy the error-status/index fields.
+pub fn get_bulk(mut c: Client, oids: Vec<snmp.oid.Oid>, non_repeaters: u64, max_repetitions: u64) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let pdu = snmp.pdu.request(.GetBulk, take_id(mut c), oids, non_repeaters.to_i64(), max_repetitions.to_i64())
+    let resp = exchange_pdu(mut c, pdu)?
+    if resp.error_status != 0 {
+        fail snmp.errors.Error.Snmp { status: snmp.pdu.status_name(resp.error_status), code: resp.error_status, index: resp.error_index.to_u64() }
+    }
+    resp.varbinds
+}
+
+/// Walks `root` and returns varbinds under that subtree.
+///
+/// Uses GETBULK by default. On `tooBig`, retries with a smaller max-repetitions.
+/// If the agent errors on GETBULK, falls back to GETNEXT. Every returned OID
+/// must be strictly greater than the previous one; otherwise the walk stops
+/// with `WalkLoop`. The walk ends when an OID leaves the subtree, on
+/// `EndOfMibView`, or when a response is empty.
+pub fn walk(mut c: Client, root: snmp.oid.Oid) -> Walk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let started = c.requests
+    let out: Vec<snmp.pdu.Varbind> = []
+    let cursor = root.clone()
+    let prev: Option<snmp.oid.Oid> = .None
+    let bulk = c.options.use_bulk
+    let max_rep = if c.options.max_rep == 0 { 1 } else { c.options.max_rep }
+    loop {
+        if out.len() >= c.options.max_results {
+            fail snmp.errors.Error.TooManyResults(c.options.max_results)
+        }
+        let batch = if bulk {
+            fetch_bulk(mut c, cursor, max_rep)?
+        } else {
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(cursor.clone())
+            get_next(mut c, oids)?
+        }
+        if batch.len() == 0 {
+            break
+        }
+        let stop = for vb in batch {
+            if vb.value is .EndOfMibView {
+                break true
+            }
+            if !snmp.oid.is_prefix_of(root, vb.oid) {
+                break true
+            }
+            if prev is .Some(p) {
+                if !snmp.oid.less(p, vb.oid) {
+                    fail snmp.errors.Error.WalkLoop { previous: snmp.oid.format(p, true), next: snmp.oid.format(vb.oid, true) }
+                }
+            }
+            prev = .Some(vb.oid.clone())
+            cursor = vb.oid.clone()
+            out.push(snmp.pdu.Varbind { oid: vb.oid.clone(), value: snmp.mock.clone_value(vb.value) })
+            if out.len() >= c.options.max_results {
+                fail snmp.errors.Error.TooManyResults(c.options.max_results)
+            }
+        } else {
+            false
+        }
+        if stop {
+            break
+        }
+        continue
+    }
+    Walk { varbinds: out, requests: c.requests - started }
+}
+
+priv fn fetch_bulk(mut c: Client, cursor: snmp.oid.Oid, start_rep: u64) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let max_rep = start_rep
+    loop {
+        let oids: Vec<snmp.oid.Oid> = []
+        oids.push(cursor.clone())
+        let pdu = snmp.pdu.request(.GetBulk, take_id(mut c), oids, 0, max_rep.to_i64())
+        let resp = exchange_pdu(mut c, pdu)?
+        if resp.error_status == 1 {
+            if max_rep <= 1 {
+                let next_oids: Vec<snmp.oid.Oid> = []
+                next_oids.push(cursor.clone())
+                return get_next(mut c, next_oids)?
+            }
+            max_rep = max_rep / 2
+            if max_rep == 0 {
+                max_rep = 1
+            }
+            continue
+        }
+        if resp.error_status != 0 {
+            let next_oids: Vec<snmp.oid.Oid> = []
+            next_oids.push(cursor.clone())
+            return get_next(mut c, next_oids)?
+        }
+        break resp.varbinds
+    }
+}
+
+priv fn take_id(mut c: Client) -> i64 {
+    let id = c.next_id
+    c.next_id += 1
+    if c.next_id <= 0 {
+        c.next_id = 1
+    }
+    id
+}
+
+priv fn finish_response(move resp: snmp.pdu.Pdu) -> Vec<snmp.pdu.Varbind> fails { snmp.errors.Error } {
+    if resp.error_status != 0 {
+        fail snmp.errors.Error.Snmp { status: snmp.pdu.status_name(resp.error_status), code: resp.error_status, index: resp.error_index.to_u64() }
+    }
+    resp.varbinds
+}
+
+priv fn exchange_pdu(mut c: Client, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let msg = snmp.v2c.request(c.community, req.clone())
+    let bytes = snmp.v2c.encode(msg)?
+    let timeout_ns = c.options.timeout_ms * 1000000
+    let attempts = c.options.retries + 1
+    let last_mismatch = false
+    let expected = req.request_id
+    for _i in 0..attempts {
+        c.requests += 1
+        let reply = snmp.transport.Transport.exchange(c.target, bytes, timeout_ns)?
+        if reply is .None {
+            continue
+        }
+        let packet = reply.unwrap_or([])
+        let decoded: Option<snmp.v2c.Message> = try {
+            Option.Some(snmp.v2c.decode(packet)?)
+        } catch {
+            err => {
+                if err is .UnsupportedVersion(_) {
+                    fail err
+                }
+                Option.None
+            },
+        }
+        if decoded is .None {
+            continue
+        }
+        let msg_in = decoded.unwrap_or(snmp.v2c.Message { version: 0, community: [], pdu: snmp.pdu.request(.Get, 0, [], 0, 0) })
+        if !snmp.v2c.community_matches(c.community, msg_in.community) {
+            fail snmp.errors.Error.Community
+        }
+        if !(msg_in.pdu.kind is .Response) {
+            fail snmp.errors.Error.NotResponse
+        }
+        if msg_in.pdu.request_id != expected {
+            last_mismatch = true
+            continue
+        }
+        return msg_in.pdu
+    }
+    if last_mismatch {
+        fail snmp.errors.Error.RequestId { expected: expected, got: expected + 1 }
+    }
+    fail snmp.errors.Error.Timeout { attempts: attempts, target: std.sys.SocketAddr.text(c.target) }
+}
