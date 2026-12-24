@@ -4,10 +4,10 @@ Keep changes focused and covered by tests.
 
 ## Setup
 
-Blood **v0.0.19** is the pinned toolchain. Clang 16+ and `lld` are required on Linux.
+Blood **v0.0.22** is the pinned toolchain. Clang 16+ and `lld` are required on Linux.
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/install.sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
 sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
