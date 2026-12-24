@@ -550,7 +550,7 @@ priv fn send_v3(mut c: Client, bytes: Vec<u8>, timeout_ns: u64, attempts: u64, e
             let kind = snmp.v3.report_kind(msg.scoped.pdu)
             if kind is .UnknownEngine | .NotInTime {
                 if msg.usm.engine_id.len() > 0 {
-                    apply_engine(mut c, msg.usm.engine_id.clone(), msg.usm.boots, msg.usm.time)?
+                    apply_engine(mut c, msg.usm.engine_id, msg.usm.boots, msg.usm.time)?
                 }
                 return Outcome { kind: .Resync, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
             }

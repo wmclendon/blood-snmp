@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Pin the workspace toolchain to Blood v0.0.22.
+- Drop a needless `engine_id` clone in SNMPv3 report handling so `blood lint` reports 0 findings.
+
 ## v0.1.0-alpha.1 — 2026-12-23
 
 Initial alpha of the SNMPv2c and SNMPv3 USM client library and `bsnmpwalk` CLI.
