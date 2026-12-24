@@ -10,7 +10,7 @@ Pinned toolchain: **Blood v0.0.22**. Blood is pre-alpha; APIs can change before 
 
 **Crypto disclaimer:** Blood's `std.crypto` is early pre-alpha and unaudited. SNMPv3 authentication and privacy in this library are not for production security use until that changes. AES-128-CFB uses a pure-Blood AES-128 block encrypt because Blood 0.0.22 does not export a public raw AES block or CFB mode.
 
-This is the `v0.1.0-alpha.1` release. The Git tag is `v0.1.0-alpha.1`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.1`.
+This is the `v0.1.0-alpha.2` release. The Git tag is `v0.1.0-alpha.2`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.2`.
 
 ## Install Blood
 
@@ -101,14 +101,14 @@ SNMPv3 USM:
 
 ## Depend on `snmp`
 
-Add the library from Git tag `v0.1.0-alpha.1`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
+Add the library from Git tag `v0.1.0-alpha.2`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
 
 ```blood
 Package {
     name: "my-app"
     version: "0.1.0"
     deps: [
-        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.1", path: "snmp" }, caps: [.Net, .Clock] }
+        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.2", path: "snmp" }, caps: [.Net, .Clock] }
     ]
 }
 ```

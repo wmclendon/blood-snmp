@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## [0.1.0-alpha.2] - 2026-12-24
 
-- Pin the workspace toolchain to Blood v0.0.22.
+- Upgrade the workspace toolchain to Blood `0.0.22`.
+- Pin Blood `0.0.22` in `workspace.blood`.
 - Drop a needless `engine_id` clone in SNMPv3 report handling so `blood lint` reports 0 findings.
+- Refresh README, CONTRIBUTING, and installer URLs for the Blood `0.0.22` toolchain.
 
 ## v0.1.0-alpha.1 — 2026-12-23
 
