@@ -221,11 +221,13 @@ pub fn get_bulk(mut c: Client, oids: Vec<snmp.oid.Oid>, non_repeaters: u64, max_
 
 /// Walks `root` and returns varbinds under that subtree.
 ///
-/// Uses GETBULK by default. On `tooBig`, retries with a smaller max-repetitions.
-/// If the agent errors on GETBULK, falls back to GETNEXT. Every returned OID
-/// must be strictly greater than the previous one; otherwise the walk stops
-/// with `WalkLoop`. The walk ends when an OID leaves the subtree, on
-/// `EndOfMibView`, or when a response is empty.
+/// A one-arc root such as `.1` walks every object under that arc, matching
+/// `snmpwalk host .1` for the whole SNMP tree. Uses GETBULK by default. On
+/// `tooBig`, retries with a smaller max-repetitions. If the agent errors on
+/// GETBULK, falls back to GETNEXT. Every returned OID must be strictly greater
+/// than the previous one; otherwise the walk stops with `WalkLoop`. The walk
+/// ends when an OID leaves the subtree, on `EndOfMibView`, or when a response
+/// is empty.
 pub fn walk(mut c: Client, root: snmp.oid.Oid) -> Walk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     let started = c.requests
     let out: Vec<snmp.pdu.Varbind> = []

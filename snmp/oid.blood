@@ -22,6 +22,9 @@ pub fn Oid.len(o: Oid) -> u64 {
 }
 
 /// Parses dotted text with or without a leading dot.
+///
+/// One-arc roots such as `.1` (`iso`) are accepted so a walk can cover the
+/// whole SNMP tree, matching `snmpwalk host .1`.
 pub fn parse(text: str) -> Oid fails { snmp.errors.Error } {
     let trimmed = text.trim()
     if trimmed.is_empty() {
@@ -35,7 +38,7 @@ pub fn parse(text: str) -> Oid fails { snmp.errors.Error } {
         }
         start = 1
     }
-    if parts.len() < start + 2 {
+    if parts.len() < start + 1 {
         fail snmp.errors.Error.BadOid(text.clone())
     }
     if parts.len() - start > MAX_ARCS {
@@ -66,12 +69,14 @@ pub fn parse(text: str) -> Oid fails { snmp.errors.Error } {
         arcs.push(n.to_u32())
     }
     let first = arcs[0]
-    let second = arcs[1]
     if first > 2 {
         fail snmp.errors.Error.BadOid(text.clone())
     }
-    if first < 2 && second > 39 {
-        fail snmp.errors.Error.BadOid(text.clone())
+    if arcs.len() >= 2 {
+        let second = arcs[1]
+        if first < 2 && second > 39 {
+            fail snmp.errors.Error.BadOid(text.clone())
+        }
     }
     Oid { arcs: arcs }
 }
@@ -179,14 +184,21 @@ pub fn index_arcs(prefix: Oid, instance: Oid) -> Vec<u32> fails { snmp.errors.Er
 }
 
 /// Encodes OID contents (no tag or length) in BER.
+///
+/// BER requires at least two arcs. A one-arc OID such as `.1` is encoded as
+/// `first.0` (`.1.0`), matching net-snmp, so GETNEXT/GETBULK can start a
+/// whole-tree walk. Decoding always yields two or more arcs.
 pub fn encode_contents(o: Oid, mut out: std.bytes.Bytes) fails { snmp.errors.Error } {
-    if o.arcs.len() < 2 {
-        fail snmp.errors.decode("OID needs at least two arcs")
+    if o.arcs.len() == 0 {
+        fail snmp.errors.decode("OID needs at least one arc")
     }
     let first = o.arcs[0]
-    let second = o.arcs[1]
     if first > 2 {
         fail snmp.errors.decode("OID first arc out of range")
+    }
+    let second: u32 = 0
+    if o.arcs.len() >= 2 {
+        second = o.arcs[1]
     }
     if first < 2 && second > 39 {
         fail snmp.errors.decode("OID second arc out of range")
@@ -196,8 +208,10 @@ pub fn encode_contents(o: Oid, mut out: std.bytes.Bytes) fails { snmp.errors.Err
         fail snmp.errors.decode("OID first subidentifier overflow")
     }
     encode_subid(head.to_u32(), mut out)
-    for i in 2..o.arcs.len() {
-        encode_subid(o.arcs[i], mut out)
+    if o.arcs.len() >= 2 {
+        for i in 2..o.arcs.len() {
+            encode_subid(o.arcs[i], mut out)
+        }
     }
 }
 

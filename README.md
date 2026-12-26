@@ -84,6 +84,7 @@ See `examples/README.md` for the same snippets, including table-index extraction
 
 Walk policy:
 
+- `snmp.oid.parse(".1")` and `bsnmpwalk host .1` walk the whole SNMP tree, matching `snmpwalk host .1`.
 - Default walk uses `GETBULK` (`max_rep` 25).
 - On `tooBig`, the client retries with a smaller repetition count, then falls back to `GETNEXT`.
 - If the agent errors on `GETBULK`, the walk falls back to `GETNEXT`.
@@ -148,6 +149,7 @@ Package {
 ```sh
 bsnmpwalk -c public 127.0.0.1
 bsnmpwalk -c public -p 161 --no-bulk 127.0.0.1 1.3.6.1.2.1
+bsnmpwalk -c public 127.0.0.1 .1
 bsnmpwalk --get 127.0.0.1 1.3.6.1.2.1.1.5.0
 bsnmpwalk --json 127.0.0.1
 
@@ -180,7 +182,7 @@ Passphrases can also come from `SNMP_AUTH_PASS` and `SNMP_PRIV_PASS` when `-A` /
 | `-X`, `--priv-pass` | | SNMPv3 privacy passphrase |
 | `--context` | empty | SNMPv3 context name |
 | `-h`, `--help` / `--version` | | Help and program version |
-| `<host> [root-oid]` | root `1.3.6.1.2.1.1` | Target and optional root OID |
+| `<host> [root-oid]` | root `1.3.6.1.2.1.1` | Target and optional root OID. `.1` walks the whole SNMP tree |
 
 Text output is `net-snmp`-familiar:
 

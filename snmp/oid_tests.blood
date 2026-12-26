@@ -10,13 +10,30 @@ test "parse and format round trip with and without leading dot" {
     assert format(b, false) == "1.3.6.1.2.1.1"
 }
 
+test "parse one-arc walk roots such as .1" {
+    let iso = parse(".1")?
+    let iso_bare = parse("1")?
+    let ccitt = parse("0")?
+    let joint = parse(".2")?
+    assert iso.arcs.len() == 1
+    assert iso.arcs[0] == 1
+    assert iso_bare.arcs.len() == 1
+    assert format(iso, false) == "1"
+    assert format(iso, true) == ".1"
+    assert format(iso_bare, true) == ".1"
+    assert ccitt.arcs[0] == 0
+    assert joint.arcs[0] == 2
+    let sys = parse("1.3.6.1.2.1.1.1.0")?
+    assert is_prefix_of(iso, sys)
+}
+
 test "reject invalid OID text" {
     assert parse_fails("")
     assert parse_fails(".")
-    assert parse_fails("1")
     assert parse_fails("1.")
     assert parse_fails("1..2")
     assert parse_fails("1.a.2")
+    assert parse_fails("3")
     assert parse_fails("3.1")
     assert parse_fails("1.40")
     assert parse_fails("0.40")
@@ -40,6 +57,14 @@ test "BER OID multi-byte subidentifiers round trip" {
     encode_contents(o, mut buf)?
     let pair = decode_contents(buf, 0, buf.len())?
     assert format(pair.0, false) == "1.3.6.1.4.1.8072.3.2.10"
+}
+
+test "BER encodes a one-arc OID as first.0" {
+    let iso = parse(".1")?
+    let buf = std.bytes.Bytes.new()
+    encode_contents(iso, mut buf)?
+    let pair = decode_contents(buf, 0, buf.len())?
+    assert format(pair.0, false) == "1.0"
 }
 
 test "reject unterminated and overlong OID encodings" {
