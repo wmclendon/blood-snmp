@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Upgrade the workspace toolchain to Blood `0.0.23`.
+- Pin Blood `0.0.23` in `workspace.blood`.
+- Refresh README, CONTRIBUTING, AGENTS.md, and HMAC-MD5 notes for the Blood `0.0.23` toolchain.
+- The library and `bsnmpwalk` compiled, tested, and built on `0.0.23` without source changes.
 - Accept one-arc OID roots such as `.1` and walk the whole SNMP tree, matching `snmpwalk host .1`.
 
 ## [0.1.0-alpha.2] - 2026-12-24

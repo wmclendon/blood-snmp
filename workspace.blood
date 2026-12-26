@@ -1,4 +1,4 @@
 Workspace {
     members: ["snmp", "bsnmpwalk"]
-    toolchain: "0.0.22"
+    toolchain: "0.0.23"
 }
