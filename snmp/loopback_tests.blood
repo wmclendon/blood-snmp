@@ -107,7 +107,9 @@ test "live UDP walk GETNEXT and GETBULK against the mock responder" {
                     oids.push(oid)
                     let nxt = get_next(mut c2, oids)?
                     let bulk = get_bulk(mut c2, oids, 0, 3)?
-                    (walked.varbinds.len(), walked2.varbinds.len(), nxt.len(), bulk.len())
+                    let whole = snmp.oid.parse(".1")?
+                    let walked_all = walk(mut c2, whole)?
+                    (walked.varbinds.len(), walked2.varbinds.len(), nxt.len(), bulk.len(), walked_all.varbinds.len())
                 }
             }
             let _ = std.tasks.Task.join_ok(move task)
@@ -117,6 +119,7 @@ test "live UDP walk GETNEXT and GETBULK against the mock responder" {
         assert counts.1 == 7
         assert counts.2 == 1
         assert counts.3 == 3
+        assert counts.4 == 7
     }
 }
 
