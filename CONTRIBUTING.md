@@ -4,7 +4,7 @@ Keep changes focused and covered by tests.
 
 ## Setup
 
-Blood **v0.0.23** is the pinned toolchain. Clang 16+ and `lld` are required on Linux.
+Blood **v0.0.25** is the pinned toolchain. Clang 16+ and `lld` are required on Linux.
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
@@ -21,6 +21,8 @@ blood lint
 blood test
 blood build bsnmpwalk.main -o ./bin/bsnmpwalk
 ```
+
+CI runs the same commands on Linux x86-64 and macOS arm64 for every pull request.
 
 `blood lint` should report 0 findings. Do not commit `./bin/`, `.blood/`, or temporary `snmpd` configs.
 
