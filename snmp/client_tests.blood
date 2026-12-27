@@ -252,6 +252,26 @@ test "walk stops on EndOfMibView" {
     assert result.varbinds.len() == 1
 }
 
+test "late answer to an earlier request is ignored without using an attempt" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.duplicate_reply_once = true
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 20, retries: 0, use_bulk: false, max_rep: 25, max_results: 100 }
+            let c = Client.new(target(), "public", opts)
+            let first = get_one(mut c, sysdescr()?)?
+            let second = get_one(mut c, snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)?
+            (c.requests, snmp.value.format_value(snmp.mock.clone_value(first.value)), snmp.value.format_value(snmp.mock.clone_value(second.value)))
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.0 == 2
+    assert result.1 == "\"MockOS 1.0\""
+    assert result.2 == "\"core-01\""
+}
+
 priv fn release_agent(move state: Shared<Mutex<snmp.transport.Agent>>) {
     Shared.release_mutex(move state)
 }

@@ -221,3 +221,92 @@ pub fn serve_udp(raw: i32, move mib: Vec<snmp.pdu.Varbind>, max_requests: u64, d
     }
     std.sys.Poll.close(mut poll) ?? ()
 }
+
+priv struct DelayedReply {
+    due_ns: u64,
+    addr: std.sys.SocketAddr,
+    request: Vec<u8>,
+    reply: Vec<u8>,
+}
+
+/// Serves SNMP on an already-bound UDP socket, delaying each distinct request's reply by
+/// `delay_ns` and ignoring retry duplicates until the reply is sent.
+pub fn serve_udp_delayed(raw: i32, move mib: Vec<snmp.pdu.Varbind>, max_requests: u64, delay_ns: u64, idle_timeout_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let agent = snmp.transport.Agent.from_mib(move mib)
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let registered = try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        return
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    let pending: Option<DelayedReply> = .None
+    let served: u64 = 0
+    let last_activity = std.sys.Clock.now()
+    while served < max_requests {
+        let now = std.sys.Clock.now()
+        let due_now = if pending is .Some(p) {
+            p.due_ns <= now
+        } else {
+            false
+        }
+        if due_now {
+            if pending is .Some(p) {
+                let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_to(fd, p.addr, p.reply)
+                let _ = sent
+            }
+            pending = .None
+            served += 1
+            continue
+        }
+        let now2 = std.sys.Clock.now()
+        let wait_ns = if pending is .Some(p) {
+            if p.due_ns > now2 {
+                p.due_ns - now2
+            } else {
+                0
+            }
+        } else {
+            let elapsed = now2 - last_activity
+            if elapsed >= idle_timeout_ns {
+                break
+            }
+            idle_timeout_ns - elapsed
+        }
+        if wait_ns == 0 {
+            continue
+        }
+        let n = try { std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            continue
+        }
+        let inbox = std.bytes.Bytes.with_capacity(65535)
+        let info = try { std.sys.Net.recv_from(fd, mut inbox, 65535)? } catch { std.sys.IoError { .. } => break }
+        let req = std.bytes.Bytes.into_vec(move inbox)
+        let duplicate = if pending is .Some(p) {
+            p.request == req
+        } else {
+            false
+        }
+        if duplicate {
+            last_activity = std.sys.Clock.now()
+            continue
+        }
+        last_activity = std.sys.Clock.now()
+        let answered = try answer(mut agent, req)
+        let reply = match answered {
+            .Ok(bytes) => bytes,
+            .Err(_) => [],
+        }
+        if reply.len() > 0 {
+            pending = .Some(DelayedReply { due_ns: std.sys.Clock.now() + delay_ns, addr: info.addr, request: req, reply: reply })
+        }
+    }
+}

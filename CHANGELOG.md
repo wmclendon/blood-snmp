@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fix `Transport.Live` to reuse one UDP socket per address family for the life of the layer, so delayed answers can arrive on retries without opening a new source port per attempt.
+- Ignore malformed and late responses with another request/message ID by continuing to wait until the attempt deadline instead of consuming a retry; apply the same receive loop to SNMPv3 discovery and requests.
+
 ## [0.1.0-alpha.3] - 2026-12-26
 
 - Upgrade the workspace toolchain to Blood `0.0.23`.
