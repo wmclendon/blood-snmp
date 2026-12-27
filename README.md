@@ -4,13 +4,13 @@ Pure-Blood SNMP client library (`snmp`) and `bsnmpwalk`, a small walk/get CLI.
 
 Repository: https://github.com/wmclendon/blood-snmp
 
-The library has no C/FFI and no `net-snmp` dependency. It supports read-only SNMPv2c and SNMPv3 USM: `GET`, `GETNEXT`, `GETBULK`, and `walk`.
+The library has no C/FFI and no `net-snmp` dependency. It supports read-only SNMPv2c and SNMPv3 USM: `GET`, `GETNEXT`, `GETBULK`, `walk`, and table-aware multi-column walks.
 
 Pinned toolchain: **Blood v0.0.23**. Blood is pre-alpha; APIs can change before 1.0.
 
 **Crypto disclaimer:** Blood's `std.crypto` is early pre-alpha and unaudited. SNMPv3 authentication and privacy in this library are not for production security use until that changes. AES-128-CFB uses a pure-Blood AES-128 block encrypt because Blood 0.0.23 does not export a public raw AES block or CFB mode.
 
-This is the `v0.1.0-alpha.4` release. The Git tag is `v0.1.0-alpha.4`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.4`.
+This is the `v0.1.0-alpha.5` release. The Git tag is `v0.1.0-alpha.5`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.5`.
 
 ## Install Blood
 
@@ -93,6 +93,24 @@ Walk policy:
 - The walk stops when an OID leaves the subtree, on `EndOfMibView`, or on an empty response.
 - Every returned OID must be strictly greater than the previous one. A non-monotonic agent fails with `WalkLoop`.
 
+Table walking:
+
+- `snmp.tables.walk_table(client, table_root, column_arcs)` walks columns under a standard SMI table entry (entry arc `1`), for example `IF_TABLE` columns `[2, 3, 8]`.
+- `snmp.tables.walk_columns(client, column_oids)` takes full column OIDs and fetches multiple columns together with multi-column `GETBULK`.
+- `snmp.tables.walk_table_all(client, table_root)` walks every column under a table root and groups instances into rows.
+- Rows are grouped by instance index arcs (`Row.index`) and cells carry their full column OID (`Cell.column`); sparse rows keep only the cells that exist. If the agent rejects `GETBULK` or `tooBig` cannot be reduced, the walk falls back to per-column `GETNEXT`.
+
+```blood
+let table = snmp.tables.parse_root(snmp.tables.IF_TABLE)?
+let walked = snmp.tables.walk_table(mut c, table, [2, 3, 8])?
+for row in walked.rows {
+    let index = snmp.oid.format(row.index, false)
+    for cell in row.cells {
+        let line = snmp.value.format_line(cell.column, snmp.mock.clone_value(cell.value))
+    }
+}
+```
+
 SNMPv3 USM:
 
 - The first v3 request is an engine-discovery probe (`noAuthNoPriv`, empty engine ID).
@@ -105,14 +123,14 @@ SNMPv3 USM:
 
 ## Depend on `snmp`
 
-Add the library from Git tag `v0.1.0-alpha.4`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
+Add the library from Git tag `v0.1.0-alpha.5`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
 
 ```blood
 Package {
     name: "my-app"
     version: "0.1.0"
     deps: [
-        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.4", path: "snmp" }, caps: [.Net, .Clock] }
+        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.5", path: "snmp" }, caps: [.Net, .Clock] }
     ]
 }
 ```
