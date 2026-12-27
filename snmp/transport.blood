@@ -36,6 +36,7 @@ pub struct Agent {
     pub v3_priv_proto: snmp.usm.PrivProto,
     pub v3_priv_key: Vec<u8>,
     pub v3_reply_level: Option<snmp.usm.Level>,
+    pub drop_over_bytes: u64,
     pub duplicate_reply_once: bool,
     pub pending: std.VecDeque<Vec<u8>>,
 }
@@ -65,6 +66,7 @@ pub fn Agent.from_mib(move mib: Vec<snmp.pdu.Varbind>) -> Agent {
         v3_priv_proto: .None,
         v3_priv_key: [],
         v3_reply_level: .None,
+        drop_over_bytes: 0,
         duplicate_reply_once: false,
         pending: std.VecDeque.new<Vec<u8>>(),
     }
@@ -89,6 +91,9 @@ pub layer Transport.Memory(move state: Shared<Mutex<Agent>>): Transport {
                 return ()
             }
             let reply = snmp.mock.answer(mut agent, request)?
+            if agent.drop_over_bytes > 0 && reply.len() > agent.drop_over_bytes {
+                return ()
+            }
             if agent.duplicate_reply_once {
                 agent.duplicate_reply_once = false
                 let dup = reply.clone()

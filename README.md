@@ -96,7 +96,7 @@ Walk policy:
 Table walking:
 
 - `snmp.tables.walk_table(client, table_root, column_arcs)` walks columns under a standard SMI table entry (entry arc `1`), for example `IF_TABLE` columns `[2, 3, 8]`.
-- `snmp.tables.walk_columns(client, column_oids)` takes full column OIDs and fetches multiple columns together with multi-column `GETBULK`.
+- `snmp.tables.walk_columns(client, column_oids)` takes full column OIDs and fetches multiple columns together with multi-column `GETBULK`. `Options.max_rep` is treated as the total per-request value budget and divided across active columns, keeping wide-table responses small.
 - `snmp.tables.walk_table_all(client, table_root)` walks every column under a table root and groups instances into rows.
 - Rows are grouped by instance index arcs (`Row.index`) and cells carry their full column OID (`Cell.column`); sparse rows keep only the cells that exist. If the agent rejects `GETBULK` or `tooBig` cannot be reduced, the walk falls back to per-column `GETNEXT`.
 

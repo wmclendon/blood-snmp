@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Treat `Options.max_rep` as the total per-request value budget in multi-column table walks, dividing it across active columns so wide tables keep responses under UDP fragmentation limits.
+
 ## [0.1.0-alpha.5] - 2026-12-26
 
 - Add table-aware walking in `snmp.tables`: `walk_table`, `walk_columns`, `walk_table_all`, and `columns_from_table` group multi-column results into rows by instance index, use multi-column `GETBULK`, and fall back to per-column `GETNEXT`.
