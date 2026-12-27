@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.0-alpha.7] - 2026-12-27
 
 - Add streaming walks: `snmp.client.Walker` returns varbinds and `snmp.tables.TableWalker` returns complete rows, one small batch at a time, without holding the whole result in memory. `walk`, `walk_table`, and `walk_columns` now run on them.
 - `bsnmpwalk` prints a walk as replies arrive. A failed walk keeps the output so far and exits `1`; with `--json`, the array is left unclosed.
