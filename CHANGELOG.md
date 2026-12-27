@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.1.0-alpha.6] - 2026-12-26
 
 - Treat `Options.max_rep` as the total per-request value budget in multi-column table walks, dividing it across active columns so wide tables keep responses under UDP fragmentation limits.
 
