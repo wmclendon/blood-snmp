@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add table-aware walking in `snmp.tables`: `walk_table`, `walk_columns`, `walk_table_all`, and `columns_from_table` group multi-column results into rows by instance index, use multi-column `GETBULK`, and fall back to per-column `GETNEXT`.
+
 ## [0.1.0-alpha.4] - 2026-12-26
 
 - Fix `Transport.Live` to reuse one UDP socket per address family for the life of the layer, so delayed answers can arrive on retries without opening a new source port per attempt.

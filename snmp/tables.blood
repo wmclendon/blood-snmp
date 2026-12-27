@@ -30,3 +30,234 @@ pub const CDP_CACHE_TABLE: str = "1.3.6.1.4.1.9.9.23.1.2.1"
 pub fn parse_root(text: str) -> snmp.oid.Oid fails { snmp.errors.Error } {
     snmp.oid.parse(text)?
 }
+
+/// One cell in a table row, tied to its full column OID.
+pub struct Cell {
+    pub column: snmp.oid.Oid,
+    pub value: snmp.value.Value,
+}
+
+/// One table row keyed by its instance index arcs (the suffix after the column OID).
+pub struct Row {
+    pub index: snmp.oid.Oid,
+    pub cells: Vec<Cell>,
+}
+
+/// Result of a table walk grouped into rows, including how many requests were sent.
+pub struct TableWalk {
+    pub rows: Vec<Row>,
+    pub requests: u64,
+}
+
+priv struct Entry {
+    index: snmp.oid.Oid,
+    column: snmp.oid.Oid,
+    value: snmp.value.Value,
+}
+
+/// Builds full column OIDs from a standard SMI table root (entry arc 1) and relative column arcs.
+pub fn columns_from_table(table: snmp.oid.Oid, column_arcs: Vec<u32>) -> Vec<snmp.oid.Oid> {
+    let entry = snmp.oid.append_arc(table, 1)
+    let out: Vec<snmp.oid.Oid> = []
+    for arc in column_arcs {
+        out.push(snmp.oid.append_arc(entry, arc))
+    }
+    out
+}
+
+/// Walks a standard SMI table by its root OID and relative column arcs.
+///
+/// For `IF_TABLE` and columns `[2, 3, 8]`, the full column OIDs are
+/// `ifDescr`, `ifType`, and `ifOperStatus` under the table's entry arc.
+pub fn walk_table(mut c: snmp.client.Client, table: snmp.oid.Oid, column_arcs: Vec<u32>) -> TableWalk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let columns = columns_from_table(table, column_arcs)
+    walk_columns(mut c, columns)?
+}
+
+/// Walks several full column OIDs together, using multi-column GETBULK when enabled and
+/// grouping instances into rows by their index arcs.
+pub fn walk_columns(mut c: snmp.client.Client, columns: Vec<snmp.oid.Oid>) -> TableWalk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    if columns.len() == 0 {
+        fail snmp.errors.decode("table walk requires at least one column")
+    }
+    let started = c.requests
+    if !c.options.use_bulk {
+        return walk_columns_next(mut c, columns, started)?
+    }
+    let entries: Vec<Entry> = []
+    let cursors: Vec<snmp.oid.Oid> = []
+    let done: Vec<bool> = []
+    for col in columns {
+        cursors.push(col.clone())
+        done.push(false)
+    }
+    let max_rep = if c.options.max_rep == 0 { 1 } else { c.options.max_rep }
+    loop {
+        let active: Vec<u64> = []
+        for i in 0..columns.len() {
+            if !done[i] {
+                active.push(i)
+            }
+        }
+        if active.len() == 0 {
+            break
+        }
+        let req_oids: Vec<snmp.oid.Oid> = []
+        for idx in active {
+            req_oids.push(cursors[idx].clone())
+        }
+        let outcome = try snmp.client.get_bulk(mut c, req_oids, 0, max_rep)
+        if outcome is .Err(err) {
+            if err is .Snmp { code, .. } {
+                if code == 1 && max_rep > 1 {
+                    max_rep = max_rep / 2
+                    if max_rep == 0 {
+                        max_rep = 1
+                    }
+                    continue
+                }
+                return walk_columns_next(mut c, columns, started)?
+            }
+            fail err.clone()
+        }
+        let batch = outcome.unwrap_or([])
+        if batch.len() == 0 {
+            break
+        }
+        let slots = active.len()
+        let progress = false
+        for i in 0..batch.len() {
+            let col_idx = active[i % slots]
+            if done[col_idx] {
+                continue
+            }
+            let vb_oid = batch[i].oid.clone()
+            if batch[i].value is .EndOfMibView {
+                done[col_idx] = true
+                progress = true
+                continue
+            }
+            if !snmp.oid.is_prefix_of(columns[col_idx], vb_oid) {
+                done[col_idx] = true
+                progress = true
+                continue
+            }
+            if !snmp.oid.less(cursors[col_idx], vb_oid) {
+                fail snmp.errors.Error.WalkLoop { previous: snmp.oid.format(cursors[col_idx], true), next: snmp.oid.format(vb_oid, true) }
+            }
+            let idx_arcs = snmp.oid.index_arcs(columns[col_idx], vb_oid)?
+            if entries.len() >= c.options.max_results {
+                fail snmp.errors.Error.TooManyResults(c.options.max_results)
+            }
+            entries.push(Entry {
+                index: snmp.oid.Oid.from_arcs(idx_arcs),
+                column: columns[col_idx].clone(),
+                value: snmp.mock.clone_value(batch[i].value),
+            })
+            cursors[col_idx] = vb_oid
+            progress = true
+        }
+        if !progress {
+            break
+        }
+    }
+    finish_table(move entries, c.requests - started)
+}
+
+/// Walks every column under a standard SMI table root and groups the results into rows.
+pub fn walk_table_all(mut c: snmp.client.Client, table: snmp.oid.Oid) -> TableWalk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let walked = snmp.client.walk(mut c, table)?
+    let entries: Vec<Entry> = []
+    let pfx_len = table.arcs.len()
+    for vb in walked.varbinds {
+        if vb.oid.arcs.len() < pfx_len + 2 {
+            continue
+        }
+        if vb.value is .EndOfMibView {
+            continue
+        }
+        let col_arcs: Vec<u32> = []
+        for i in 0..pfx_len + 2 {
+            col_arcs.push(vb.oid.arcs[i])
+        }
+        let column = snmp.oid.Oid.from_arcs(col_arcs)
+        let idx_arcs = snmp.oid.index_arcs(column, vb.oid)?
+        entries.push(Entry {
+            index: snmp.oid.Oid.from_arcs(idx_arcs),
+            column: column,
+            value: snmp.mock.clone_value(vb.value),
+        })
+    }
+    finish_table(move entries, walked.requests)
+}
+
+priv fn walk_columns_next(mut c: snmp.client.Client, columns: Vec<snmp.oid.Oid>, started: u64) -> TableWalk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let entries: Vec<Entry> = []
+    for i in 0..columns.len() {
+        collect_column_next(mut c, columns[i], mut entries)?
+    }
+    finish_table(move entries, c.requests - started)
+}
+
+priv fn collect_column_next(mut c: snmp.client.Client, column: snmp.oid.Oid, mut entries: Vec<Entry>) -> () needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let cursor = column.clone()
+    loop {
+        let oids: Vec<snmp.oid.Oid> = []
+        oids.push(cursor.clone())
+        let batch = snmp.client.get_next(mut c, oids)?
+        if batch.len() == 0 {
+            break
+        }
+        for i in 0..batch.len() {
+            let vb_oid = batch[i].oid.clone()
+            if batch[i].value is .EndOfMibView {
+                return ()
+            }
+            if !snmp.oid.is_prefix_of(column, vb_oid) {
+                return ()
+            }
+            if !snmp.oid.less(cursor, vb_oid) {
+                fail snmp.errors.Error.WalkLoop { previous: snmp.oid.format(cursor, true), next: snmp.oid.format(vb_oid, true) }
+            }
+            let idx_arcs = snmp.oid.index_arcs(column, vb_oid)?
+            if entries.len() >= c.options.max_results {
+                fail snmp.errors.Error.TooManyResults(c.options.max_results)
+            }
+            entries.push(Entry {
+                index: snmp.oid.Oid.from_arcs(idx_arcs),
+                column: column.clone(),
+                value: snmp.mock.clone_value(batch[i].value),
+            })
+            cursor = vb_oid
+        }
+        continue
+    }
+}
+
+priv fn finish_table(move entries: Vec<Entry>, requests: u64) -> TableWalk {
+    entries.sort_by { a, b => cmp_entry(a, b) }
+    let rows: Vec<Row> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let index = entries[i].index.clone()
+        let cells: Vec<Cell> = []
+        while i < entries.len() {
+            let same = snmp.oid.cmp(entries[i].index, index) is .Equal
+            if !same {
+                break
+            }
+            cells.push(Cell { column: entries[i].column.clone(), value: snmp.mock.clone_value(entries[i].value) })
+            i += 1
+        }
+        rows.push(Row { index: index, cells: cells })
+    }
+    TableWalk { rows: rows, requests: requests }
+}
+
+priv fn cmp_entry(a: Entry, b: Entry) -> Ordering {
+    let oc = snmp.oid.cmp(a.index, b.index)
+    if oc is .Equal {
+        return snmp.oid.cmp(a.column, b.column)
+    }
+    oc
+}
