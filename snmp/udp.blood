@@ -7,7 +7,7 @@ priv fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
 }
 
 priv fn io_error(err: std.sys.IoError) -> snmp.errors.Error {
-    snmp.errors.network(err.path)
+    snmp.errors.network("$err")
 }
 
 @derive(Copy)

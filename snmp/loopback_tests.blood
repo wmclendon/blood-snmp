@@ -80,6 +80,27 @@ test "live UDP IPv6 delayed agent GET and multi-page walk succeed with retries" 
     }
 }
 
+test "live UDP send failure reports a non-empty network detail" {
+    provide { std.sys.Host } {
+        let outcome = provide { snmp.transport.Transport.Live() } {
+            let target = snmp.udp.resolve("255.255.255.255", 161)?
+            let opts = Options { timeout_ms: 20, retries: 0, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = Client.new(target, "public", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            try get(mut c, oids)
+        }
+        if outcome is .Err(err) {
+            assert err is .Network { .. }
+            if err is .Network { detail } {
+                assert detail.len() > 0
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
 test "live UDP retry succeeds after the mock drops the first request" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let bound = snmp.udp.bind_loopback()?

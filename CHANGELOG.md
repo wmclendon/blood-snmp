@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## [0.1.0-alpha.4] - 2026-12-26
 
 - Fix `Transport.Live` to reuse one UDP socket per address family for the life of the layer, so delayed answers can arrive on retries without opening a new source port per attempt.
 - Ignore malformed and late responses with another request/message ID by continuing to wait until the attempt deadline instead of consuming a retry; apply the same receive loop to SNMPv3 discovery and requests.
+- Report the underlying I/O failure reason in `Error.Network { detail }` instead of an empty path when socket operations fail.
 
 ## [0.1.0-alpha.3] - 2026-12-26
 
