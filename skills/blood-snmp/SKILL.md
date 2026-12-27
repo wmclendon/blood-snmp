@@ -15,7 +15,7 @@ This covers using the library. For Blood itself, use the `blood` skill or `blood
 Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "TAG", path: "snmp" }, caps: [.Net, .Clock] }
 ```
 
-Use the newest release tag, then run `blood pkg lock`. `.Net` and `.Clock` are the only capabilities it needs. `Walker`, `TableWalker`, `backoff`, `max_timeout_ms`, and `delay_ms` need a release after `v0.1.0-alpha.6`.
+Use the newest release tag, then run `blood pkg lock`. `.Net` and `.Clock` are the only capabilities it needs. `Walker`, `TableWalker`, `backoff`, `max_timeout_ms`, and `delay_ms` need `v0.1.0-alpha.7` or later.
 
 ## Example
 
