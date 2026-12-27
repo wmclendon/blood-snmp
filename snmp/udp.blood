@@ -1,6 +1,6 @@
 namespace snmp.udp
 
-// Live UDP helpers: resolve a host and bind a loopback socket for tests.
+// Live UDP helpers: resolve IPv4/IPv6 hosts and bind loopback sockets for tests.
 
 priv fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
@@ -10,11 +10,12 @@ priv fn io_error(err: std.sys.IoError) -> snmp.errors.Error {
     snmp.errors.network(err.path)
 }
 
-/// Live UDP transport: one ephemeral socket, poll-based timeouts, ignore foreign sources.
+/// Live UDP transport: one ephemeral socket per exchange matching the target address family,
+/// poll-based timeouts, ignore foreign sources.
 pub layer snmp.transport.Transport.Live(): snmp.transport.Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { snmp.errors.Error } {
-    let fd: std.os.Fd = bind_socket()?
-    defer close_fd(move fd)
     fn exchange(target: std.sys.SocketAddr, request: [u8], timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error } {
+        let fd: std.os.Fd = bind_socket(target)?
+        defer close_fd(move fd)
         try { std.sys.Net.set_nonblocking(fd, true)? } catch { err => fail io_error(err) }
         let sent = try { std.sys.Net.send_to(fd, target, request)? } catch { err => fail io_error(err) }
         if sent != request.len() {
@@ -67,9 +68,14 @@ pub layer snmp.transport.Transport.Live(): snmp.transport.Transport needs { std.
     }
 }
 
-priv fn bind_socket() -> std.os.Fd needs { std.sys.Net } fails { snmp.errors.Error } {
+priv fn bind_socket(target: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { snmp.errors.Error } {
+    let any = if std.sys.SocketAddr.is_v6(target) {
+        std.sys.SocketAddr.unspecified_v6(0)
+    } else {
+        std.sys.SocketAddr.unspecified(0)
+    }
     try {
-        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+        std.sys.bind_udp(any)?
     } catch {
         err => fail io_error(err),
     }
@@ -79,9 +85,10 @@ priv fn bytes_of(move buf: std.bytes.Bytes) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move buf)
 }
 
-/// Resolves `host` to a socket address. IP literals skip DNS.
+/// Resolves `host` to a socket address. Bare and bracketed IPv4/IPv6 literals skip DNS;
+/// IPv6 literals may include a numeric `%scope_id` suffix.
 pub fn resolve(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { snmp.errors.Error } {
-    let parsed: Option<std.sys.SocketAddr> = try { Option.Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch { std.Malformed { .. } => Option.None }
+    let parsed = parse_literal(host, port)
     if parsed is .Some(addr) {
         return addr
     }
@@ -104,10 +111,65 @@ pub fn resolve(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns }
     addrs[0]
 }
 
-/// Binds an ephemeral UDP socket on loopback and returns `(raw_fd, port)`.
+priv fn parse_literal(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let bracketed = host.len() >= 2 && host.byte(0) == '[' && host.byte(host.len() - 1) == ']'
+    let inner = if bracketed { host[1..host.len() - 1].clone() } else { host.clone() }
+    let pct = byte_index(inner, '%')
+    if pct >= inner.len() {
+        let plain: Option<std.sys.SocketAddr> = try {
+            Option.Some(std.sys.SocketAddr.parse_ip(inner, port)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        return plain
+    }
+    let addr_text = inner[0..pct]
+    let scope_text = inner[pct + 1..inner.len()]
+    let ip: Option<std.sys.IpAddr> = try {
+        Option.Some(std.sys.IpAddr.parse(addr_text)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let .Some(ip) = ip else { return .None }
+    let scope: Option<u64> = try {
+        Option.Some(std.num.parse_u64(scope_text)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    let .Some(scope) = scope else { return .None }
+    if scope > 4294967295 {
+        return .None
+    }
+    let scope_id = scope.to_u32()
+    match ip {
+        .V4(_) => .None,
+        .V6(v6) => .Some(std.sys.SocketAddr.v6_scoped(v6, port, scope_id)),
+    }
+}
+
+priv fn byte_index(s: str, needle: u8) -> u64 {
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            return i
+        }
+    }
+    s.len()
+}
+
+/// Binds an ephemeral UDP socket on IPv4 loopback and returns `(raw_fd, port)`.
 pub fn bind_loopback() -> (i32, u16) needs { std.sys.Net } fails { snmp.errors.Error } {
+    bind_loopback_at(std.sys.SocketAddr.localhost(0))?
+}
+
+/// Binds an ephemeral UDP socket on IPv6 loopback and returns `(raw_fd, port)`.
+pub fn bind_loopback_v6() -> (i32, u16) needs { std.sys.Net } fails { snmp.errors.Error } {
+    bind_loopback_at(std.sys.SocketAddr.localhost_v6(0))?
+}
+
+priv fn bind_loopback_at(addr: std.sys.SocketAddr) -> (i32, u16) needs { std.sys.Net } fails { snmp.errors.Error } {
     let fd = try {
-        std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        std.sys.bind_udp(addr)?
     } catch {
         err => fail io_error(err),
     }

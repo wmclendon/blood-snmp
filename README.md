@@ -10,7 +10,7 @@ Pinned toolchain: **Blood v0.0.23**. Blood is pre-alpha; APIs can change before 
 
 **Crypto disclaimer:** Blood's `std.crypto` is early pre-alpha and unaudited. SNMPv3 authentication and privacy in this library are not for production security use until that changes. AES-128-CFB uses a pure-Blood AES-128 block encrypt because Blood 0.0.23 does not export a public raw AES block or CFB mode.
 
-This is the `v0.1.0-alpha.2` release. The Git tag is `v0.1.0-alpha.2`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.2`.
+This is the `v0.1.0-alpha.3` release. The Git tag is `v0.1.0-alpha.3`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.3`.
 
 ## Install Blood
 
@@ -76,6 +76,8 @@ provide { snmp.transport.Transport.Live() } {
 
 `Config` / `Client.open` cover both versions. `Client.new` and `Client.v3` remain available. `get`, `get_many`, `get_one`, `get_next`, `get_bulk`, and `walk` are the request primitives.
 
+IPv4 and IPv6 targets are supported. `snmp.udp.resolve` accepts bare or bracketed IP literals (for example `::1`, `[::1]`, or `fe80::1%3`) and DNS host names; the live transport binds a UDP socket for the target address family.
+
 OID helpers: `is_prefix_of`, `suffix`, `index_arcs`, `last_arc`, `append_arc`. Value accessors: `as_str`, `as_bytes`, `as_i64`, `as_u64`, `as_oid`, `as_ip`, `as_mac`, plus `format_ip` and `format_mac`.
 
 Well-known roots live in `snmp.tables`: `SYSTEM`, `IF_TABLE`, `IF_X_TABLE`, `IP_ADDR_TABLE`, `IP_NET_TO_MEDIA`, `DOT1D_TP_FDB`, `LLDP_REM_TABLE`, `CDP_CACHE_TABLE`.
@@ -102,14 +104,14 @@ SNMPv3 USM:
 
 ## Depend on `snmp`
 
-Add the library from Git tag `v0.1.0-alpha.2`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
+Add the library from Git tag `v0.1.0-alpha.3`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
 
 ```blood
 Package {
     name: "my-app"
     version: "0.1.0"
     deps: [
-        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.2", path: "snmp" }, caps: [.Net, .Clock] }
+        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.3", path: "snmp" }, caps: [.Net, .Clock] }
     ]
 }
 ```
@@ -152,6 +154,8 @@ bsnmpwalk -c public -p 161 --no-bulk 127.0.0.1 1.3.6.1.2.1
 bsnmpwalk -c public 127.0.0.1 .1
 bsnmpwalk --get 127.0.0.1 1.3.6.1.2.1.1.5.0
 bsnmpwalk --json 127.0.0.1
+bsnmpwalk -c public ::1
+bsnmpwalk -c public '[fe80::1%3]'
 
 # SNMPv3
 bsnmpwalk -v 3 -u v3noauth -l noAuthNoPriv -p 1161 127.0.0.1

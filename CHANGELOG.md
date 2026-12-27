@@ -1,12 +1,13 @@
 # Changelog
 
-## Unreleased
+## [0.1.0-alpha.3] - 2026-12-26
 
 - Upgrade the workspace toolchain to Blood `0.0.23`.
 - Pin Blood `0.0.23` in `workspace.blood`.
 - Refresh README, CONTRIBUTING, AGENTS.md, and HMAC-MD5 notes for the Blood `0.0.23` toolchain.
 - The library and `bsnmpwalk` compiled, tested, and built on `0.0.23` without source changes.
 - Accept one-arc OID roots such as `.1` and walk the whole SNMP tree, matching `snmpwalk host .1`.
+- Add IPv6 target support: `snmp.udp.resolve` accepts IPv6 literals (bare, bracketed, and numeric `%scope_id`), the live UDP transport binds the target's address family, and `bind_loopback_v6` helps test IPv6 loopback.
 
 ## [0.1.0-alpha.2] - 2026-12-24
 

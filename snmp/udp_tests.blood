@@ -1,0 +1,24 @@
+namespace snmp.udp
+
+test "resolve parses IPv4 and IPv6 literals without DNS" {
+    provide { std.sys.Host } {
+        let v4 = resolve("127.0.0.1", 161)?
+        assert !std.sys.SocketAddr.is_v6(v4)
+        assert std.sys.SocketAddr.text(v4) == "127.0.0.1:161"
+        let v6 = resolve("::1", 161)?
+        assert std.sys.SocketAddr.is_v6(v6)
+        assert std.sys.SocketAddr.scope_id(v6) == 0
+        assert std.sys.SocketAddr.text(v6) == "[::1]:161"
+        let bracketed = resolve("[2001:db8::1]", 1161)?
+        assert std.sys.SocketAddr.is_v6(bracketed)
+        assert std.sys.SocketAddr.text(bracketed) == "[2001:db8::1]:1161"
+        let scoped = resolve("fe80::1%3", 161)?
+        assert std.sys.SocketAddr.is_v6(scoped)
+        assert std.sys.SocketAddr.scope_id(scoped) == 3
+        assert std.sys.SocketAddr.text(scoped) == "[fe80::1%3]:161"
+        assert parse_literal("fe80::1%4294967295", 161) is .Some(_)
+        assert parse_literal("fe80::1%4294967296", 161) is .None
+        assert parse_literal("127.0.0.1%1", 161) is .None
+        assert parse_literal("[::1]", 161) is .Some(_)
+    }
+}
