@@ -612,19 +612,36 @@ priv fn send_v3(mut c: Client, bytes: Vec<u8>, timeout_ns: u64, attempts: u64, e
     Outcome { kind: .Timeout, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
 }
 
+priv fn level_satisfied(level: snmp.usm.Level, flags: u8) -> bool {
+    if snmp.usm.Level.needs_auth(level) && (flags & snmp.v3.FLAG_AUTH) == 0 {
+        return false
+    }
+    if snmp.usm.Level.needs_priv(level) && (flags & snmp.v3.FLAG_PRIV) == 0 {
+        return false
+    }
+    true
+}
+
 priv fn decode_incoming(c: Client, packet: [u8]) -> snmp.v3.Message fails { snmp.errors.Error } {
     let auth_on = snmp.usm.Level.needs_auth(c.level)
     let priv_on = snmp.usm.Level.needs_priv(c.level)
-    // Reports such as unknownEngineIDs may arrive without auth even for auth users.
+    // Reports such as unknownEngineIDs may arrive at a lower security level than the request.
     let peek = try snmp.v3.decode_unverified(packet)
     if peek is .Ok(raw) {
         if (raw.header.flags & snmp.v3.FLAG_AUTH) == 0 && (raw.header.flags & snmp.v3.FLAG_PRIV) == 0 {
+            if !level_satisfied(c.level, raw.header.flags) && !(raw.scoped.pdu.kind is .Report) {
+                fail snmp.errors.decode("unauthenticated SNMPv3 message is not a Report")
+            }
             return raw
         }
     }
     let auth_key = if auth_on { c.auth_key.clone() } else { [] }
     let priv_key = if priv_on { c.priv_key.clone() } else { [] }
-    snmp.v3.decode(packet, c.auth_proto, auth_key, priv_key)?
+    let msg = snmp.v3.decode(packet, c.auth_proto, auth_key, priv_key)?
+    if !level_satisfied(c.level, msg.header.flags) && !(msg.scoped.pdu.kind is .Report) {
+        fail snmp.errors.decode("SNMPv3 message security level is lower than the client requested")
+    }
+    msg
 }
 
 priv fn next_salt(mut c: Client) -> Vec<u8> {

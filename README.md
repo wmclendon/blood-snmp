@@ -99,6 +99,7 @@ SNMPv3 USM:
 - `usmStatsUnknownEngineIDs` Reports supply `engineID`, boots, and time.
 - `usmStatsNotInTimeWindows` Reports resynchronize boots/time and retry.
 - Security levels: `noAuthNoPriv`, `authNoPriv`, `authPriv`.
+- Responses must meet the configured security level; lower-security messages are accepted only as Reports.
 - Authentication: HMAC-MD5-96, HMAC-SHA-1-96, HMAC-SHA-256-192.
 - Privacy: AES-128-CFB (RFC 3826).
 

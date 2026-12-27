@@ -14,26 +14,48 @@ pub fn answer(mut agent: snmp.transport.Agent, request: [u8]) -> Vec<u8> fails {
 }
 
 priv fn answer_v3(mut agent: snmp.transport.Agent, request: [u8]) -> Vec<u8> fails { snmp.errors.Error } {
-    let msg = snmp.v3.decode_unverified(request)?
+    let msg = if agent.v3_auth_key.len() > 0 || agent.v3_priv_key.len() > 0 {
+        snmp.v3.decode(request, agent.v3_auth_proto, agent.v3_auth_key, agent.v3_priv_key)?
+    } else {
+        snmp.v3.decode_unverified(request)?
+    }
     agent.v3_time += 1
+    let reply_flags = reply_security_flags(agent, msg.header.flags)
     if msg.usm.engine_id.len() == 0 {
         let report = snmp.v3.report_pdu(msg.scoped.pdu.request_id, snmp.v3.OID_UNKNOWN_ENGINE, 1)?
-        return encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, report)?
+        return encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, reply_flags, report)?
     }
     if agent.v3_not_in_time_once {
         agent.v3_not_in_time_once = false
         agent.v3_time += 5
         let report = snmp.v3.report_pdu(msg.scoped.pdu.request_id, snmp.v3.OID_NOT_IN_TIME, 1)?
-        return encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, report)?
+        return encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, reply_flags, report)?
     }
     let pdu = handle(mut agent, msg.scoped.pdu)?
-    encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, pdu)?
+    encode_v3_reply(agent, msg.header.msg_id, msg.usm.user, msg.scoped.context_name, reply_flags, pdu)?
 }
 
-priv fn encode_v3_reply(agent: snmp.transport.Agent, msg_id: i64, user: Vec<u8>, context_name: Vec<u8>, move pdu: snmp.pdu.Pdu) -> Vec<u8> fails { snmp.errors.Error } {
+priv fn reply_security_flags(agent: snmp.transport.Agent, request_flags: u8) -> u8 {
+    if agent.v3_reply_level is .Some(level) {
+        return match level {
+            .NoAuthNoPriv => 0u8,
+            .AuthNoPriv => snmp.v3.FLAG_AUTH,
+            .AuthPriv => snmp.v3.FLAG_AUTH | snmp.v3.FLAG_PRIV,
+        }
+    }
+    if agent.v3_auth_key.len() == 0 {
+        return 0
+    }
+    request_flags & (snmp.v3.FLAG_AUTH | snmp.v3.FLAG_PRIV)
+}
+
+priv fn encode_v3_reply(agent: snmp.transport.Agent, msg_id: i64, user: Vec<u8>, context_name: Vec<u8>, flags: u8, move pdu: snmp.pdu.Pdu) -> Vec<u8> fails { snmp.errors.Error } {
+    let auth_on = (flags & snmp.v3.FLAG_AUTH) != 0
+    let priv_on = (flags & snmp.v3.FLAG_PRIV) != 0
+    let salt = if priv_on { reply_salt(agent.v3_time.to_u64()) } else { [] }
     let out = snmp.v3.Outgoing {
         msg_id: msg_id,
-        flags: 0,
+        flags: flags,
         engine_id: agent.v3_engine_id.clone(),
         boots: agent.v3_boots,
         time: agent.v3_time,
@@ -41,13 +63,26 @@ priv fn encode_v3_reply(agent: snmp.transport.Agent, msg_id: i64, user: Vec<u8>,
         context_engine_id: agent.v3_engine_id.clone(),
         context_name: context_name.clone(),
         pdu: pdu,
-        auth: .None,
-        auth_key: [],
-        priv_proto: .None,
-        priv_key: [],
-        salt: [],
+        auth: if auth_on { agent.v3_auth_proto } else { snmp.usm.AuthProto.None },
+        auth_key: if auth_on { agent.v3_auth_key.clone() } else { [] },
+        priv_proto: if priv_on { agent.v3_priv_proto } else { snmp.usm.PrivProto.None },
+        priv_key: if priv_on { agent.v3_priv_key.clone() } else { [] },
+        salt: salt,
     }
     snmp.v3.encode(out)?
+}
+
+priv fn reply_salt(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(((n >> 56) & 255).to_u8())
+    out.push(((n >> 48) & 255).to_u8())
+    out.push(((n >> 40) & 255).to_u8())
+    out.push(((n >> 32) & 255).to_u8())
+    out.push(((n >> 24) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    out
 }
 
 priv fn handle(mut agent: snmp.transport.Agent, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu fails { snmp.errors.Error } {

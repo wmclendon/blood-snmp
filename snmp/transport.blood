@@ -31,6 +31,11 @@ pub struct Agent {
     pub v3_boots: i64,
     pub v3_time: i64,
     pub v3_not_in_time_once: bool,
+    pub v3_auth_proto: snmp.usm.AuthProto,
+    pub v3_auth_key: Vec<u8>,
+    pub v3_priv_proto: snmp.usm.PrivProto,
+    pub v3_priv_key: Vec<u8>,
+    pub v3_reply_level: Option<snmp.usm.Level>,
     pub duplicate_reply_once: bool,
     pub pending: std.VecDeque<Vec<u8>>,
 }
@@ -55,6 +60,11 @@ pub fn Agent.from_mib(move mib: Vec<snmp.pdu.Varbind>) -> Agent {
         v3_boots: 1,
         v3_time: 100,
         v3_not_in_time_once: false,
+        v3_auth_proto: .None,
+        v3_auth_key: [],
+        v3_priv_proto: .None,
+        v3_priv_key: [],
+        v3_reply_level: .None,
         duplicate_reply_once: false,
         pending: std.VecDeque.new<Vec<u8>>(),
     }
