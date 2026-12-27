@@ -74,100 +74,243 @@ pub fn walk_table(mut c: snmp.client.Client, table: snmp.oid.Oid, column_arcs: V
     walk_columns(mut c, columns)?
 }
 
-/// Walks several full column OIDs together, using multi-column GETBULK when enabled and
-/// grouping instances into rows by their index arcs.
-pub fn walk_columns(mut c: snmp.client.Client, columns: Vec<snmp.oid.Oid>) -> TableWalk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+/// A multi-column table walk in progress: complete rows, a few at a time.
+///
+/// Rows arrive in index order. A row is held back until every column has passed its index, and
+/// columns that are ahead wait for the others, so about one reply is buffered at most.
+/// Call `TableWalker.next` until it returns `.None`.
+pub struct TableWalker {
+    /// Cells received so far, checked against `Options.max_results`.
+    pub count: u64,
+    priv columns: Vec<Column>,
+    // Cells of incomplete rows, in descending order so complete ones pop off the end.
+    priv pending: Vec<Entry>,
+    priv bulk: bool,
+    priv sizer: snmp.bulk.Sizer,
+    priv rejected: u64,
+    // Most columns to put in one request.
+    priv width: u64,
+    priv failure: Option<snmp.errors.Error>,
+}
+
+priv struct Column {
+    oid: snmp.oid.Oid,
+    cursor: snmp.oid.Oid,
+    // Index of the last cell received; no arcs before the first.
+    index: snmp.oid.Oid,
+    done: bool,
+}
+
+/// Prepares a walk of full column OIDs, such as those from `columns_from_table`, with the
+/// options of `c`. Sends nothing until `TableWalker.next`.
+pub fn TableWalker.new(c: snmp.client.Client, columns: Vec<snmp.oid.Oid>) -> TableWalker fails { snmp.errors.Error } {
     if columns.len() == 0 {
         fail snmp.errors.decode("table walk requires at least one column")
     }
-    let started = c.requests
-    if !c.options.use_bulk {
-        return walk_columns_next(mut c, columns, started)?
+    let cols: Vec<Column> = []
+    for oid in columns {
+        cols.push(Column { oid: oid.clone(), cursor: oid.clone(), index: snmp.oid.Oid.from_arcs([]), done: false })
     }
-    let entries: Vec<Entry> = []
-    let cursors: Vec<snmp.oid.Oid> = []
-    let done: Vec<bool> = []
-    for col in columns {
-        cursors.push(col.clone())
-        done.push(false)
+    TableWalker {
+        count: 0,
+        columns: cols,
+        pending: [],
+        bulk: c.options.use_bulk,
+        sizer: snmp.bulk.Sizer.new(c.options.max_rep),
+        rejected: 0,
+        width: columns.len(),
+        failure: .None,
     }
-    let max_rep = if c.options.max_rep == 0 { 1 } else { c.options.max_rep }
+}
+
+/// The next complete rows, never an empty list, or `.None` when every column is finished.
+///
+/// Uses multi-column GETBULK by default and adapts to `tooBig`, timeouts, and rejected GETBULK
+/// like `snmp.client.Walker.next`, also asking for fewer columns at once when it must.
+///
+/// Fails with `WalkLoop` or `TooManyResults` after returning the rows completed before it.
+/// After `Timeout`, calling again resumes from the same place.
+pub fn TableWalker.next(mut w: TableWalker, mut c: snmp.client.Client) -> Option<Vec<Row>> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     loop {
-        let active: Vec<u64> = []
-        for i in 0..columns.len() {
-            if !done[i] {
-                active.push(i)
+        let rows = take_complete(mut w)
+        if rows.len() > 0 {
+            return .Some(rows)
+        }
+        if w.failure is .Some(err) {
+            fail err.clone()
+        }
+        let asked = columns_to_ask(w)
+        if asked.len() == 0 {
+            return .None
+        }
+        let batch = fetch(mut w, mut c, mut asked)?
+        ingest(mut w, asked, batch, c.options.max_results)?
+    }
+}
+
+// Lowest index reached by an unfinished column. Rows up to it are complete. `.None` when all
+// columns are finished.
+priv fn watermark(w: TableWalker) -> Option<snmp.oid.Oid> {
+    let low: Option<snmp.oid.Oid> = .None
+    for col in w.columns {
+        if col.done {
+            continue
+        }
+        let lower = if low is .Some(l) { snmp.oid.less(col.index, l) } else { true }
+        if lower {
+            low = .Some(col.index.clone())
+        }
+    }
+    low
+}
+
+priv fn take_complete(mut w: TableWalker) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if w.pending.len() == 0 {
+        return rows
+    }
+    let low = watermark(w)
+    w.pending.sort_by { a, b => cmp_entry(b, a) }
+    while w.pending.len() > 0 {
+        let last = w.pending.len() - 1
+        if low is .Some(l) {
+            if snmp.oid.less(l, w.pending[last].index) {
+                break
             }
         }
-        if active.len() == 0 {
-            break
+        if w.pending.try_pop() is .Some(entry) {
+            push_cell(mut rows, move entry)
         }
-        let req_oids: Vec<snmp.oid.Oid> = []
-        for idx in active {
-            req_oids.push(cursors[idx].clone())
+    }
+    rows
+}
+
+// Unfinished columns at the watermark. Those past it hold pending cells and wait.
+priv fn columns_to_ask(w: TableWalker) -> Vec<u64> {
+    let asked: Vec<u64> = []
+    if watermark(w) is .Some(low) {
+        for i in 0..w.columns.len() {
+            if !w.columns[i].done && asked.len() < w.width && snmp.oid.cmp(w.columns[i].index, low) is .Equal {
+                asked.push(i)
+            }
         }
-        // `max_rep` is the total per-request value budget, spread across active columns.
-        let rows = max_rep / active.len()
-        let per_column = if rows == 0 { 1 } else { rows }
-        let outcome = try snmp.client.get_bulk(mut c, req_oids, 0, per_column)
-        if outcome is .Err(err) {
-            if err is .Snmp { code, .. } {
-                if code == 1 && per_column > 1 {
-                    max_rep = max_rep / 2
-                    if max_rep == 0 {
-                        max_rep = 1
-                    }
-                    continue
+    }
+    asked
+}
+
+// One reply for the columns in `asked`, which shrinks when the agent can't answer for them all.
+priv fn fetch(mut w: TableWalker, mut c: snmp.client.Client, mut asked: Vec<u64>) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    loop {
+        let oids: Vec<snmp.oid.Oid> = []
+        for i in asked {
+            oids.push(w.columns[i].cursor.clone())
+        }
+        if w.bulk {
+            // The size is the total per-request value budget, spread across the columns.
+            let share = w.sizer.size / asked.len()
+            let per_column = if share == 0 { 1 } else { share }
+            let used = per_column
+            let outcome = try snmp.client.get_bulk_shrinking(mut c, oids, mut used)
+            if outcome is .Ok(_) {
+                w.rejected = 0
+                snmp.bulk.Sizer.answered(mut w.sizer, per_column * asked.len(), used * asked.len())
+                return outcome.unwrap_or([])
+            }
+            if outcome is .Err(err) {
+                if !(err is .Snmp { .. }) {
+                    fail err.clone()
                 }
-                return walk_columns_next(mut c, columns, started)?
+                if err is .Snmp { code, .. } {
+                    if code == 1 && used > 1 {
+                        snmp.bulk.Sizer.too_big(mut w.sizer, used * asked.len())
+                        continue
+                    }
+                    if code == 1 && asked.len() > 1 {
+                        narrow(mut w, mut asked)
+                        continue
+                    }
+                }
+            }
+        }
+        let outcome = try snmp.client.get_next(mut c, oids)
+        if outcome is .Err(err) {
+            // One bad column fails the whole request, so narrow it down before giving up.
+            if err is .Snmp { .. } && asked.len() > 1 {
+                narrow(mut w, mut asked)
+                continue
             }
             fail err.clone()
         }
-        let batch = outcome.unwrap_or([])
-        if batch.len() == 0 {
-            break
+        if w.bulk {
+            w.rejected += 1
+            if w.rejected >= snmp.client.MAX_BULK_REJECTIONS {
+                w.bulk = false
+            }
         }
-        let slots = active.len()
-        let progress = false
-        for i in 0..batch.len() {
-            let col_idx = active[i % slots]
-            if done[col_idx] {
-                continue
-            }
-            let vb_oid = batch[i].oid.clone()
-            if batch[i].value is .EndOfMibView {
-                done[col_idx] = true
-                progress = true
-                continue
-            }
-            if !snmp.oid.is_prefix_of(columns[col_idx], vb_oid) {
-                done[col_idx] = true
-                progress = true
-                continue
-            }
-            if !snmp.oid.less(cursors[col_idx], vb_oid) {
-                fail snmp.errors.Error.WalkLoop { previous: snmp.oid.format(cursors[col_idx], true), next: snmp.oid.format(vb_oid, true) }
-            }
-            let idx_arcs = snmp.oid.index_arcs(columns[col_idx], vb_oid)?
-            if entries.len() >= c.options.max_results {
-                fail snmp.errors.Error.TooManyResults(c.options.max_results)
-            }
-            entries.push(Entry {
-                index: snmp.oid.Oid.from_arcs(idx_arcs),
-                column: columns[col_idx].clone(),
-                value: snmp.mock.clone_value(batch[i].value),
-            })
-            cursors[col_idx] = vb_oid
-            progress = true
-        }
-        if !progress {
-            break
+        return outcome.unwrap_or([])
+    }
+}
+
+priv fn narrow(mut w: TableWalker, mut asked: Vec<u64>) {
+    w.width = asked.len() / 2
+    asked.truncate(w.width)
+}
+
+// Files a reply's cells under their columns. Varbinds cycle through `asked` in order.
+priv fn ingest(mut w: TableWalker, asked: Vec<u64>, batch: Vec<snmp.pdu.Varbind>, max_results: u64) -> () fails { snmp.errors.Error } {
+    if batch.len() == 0 {
+        for i in asked {
+            w.columns[i].done = true
         }
     }
-    finish_table(move entries, c.requests - started)
+    for n in 0..batch.len() {
+        let i = asked[n % asked.len()]
+        if w.columns[i].done {
+            continue
+        }
+        let oid: view snmp.oid.Oid = batch[n].oid
+        if batch[n].value is .EndOfMibView || !snmp.oid.is_prefix_of(w.columns[i].oid, oid) {
+            w.columns[i].done = true
+            continue
+        }
+        if !snmp.oid.less(w.columns[i].cursor, oid) {
+            w.failure = .Some(snmp.errors.Error.WalkLoop { previous: snmp.oid.format(w.columns[i].cursor, true), next: snmp.oid.format(oid, true) })
+            return ()
+        }
+        if w.count >= max_results {
+            w.failure = .Some(snmp.errors.Error.TooManyResults(max_results))
+            return ()
+        }
+        let index = snmp.oid.Oid.from_arcs(snmp.oid.index_arcs(w.columns[i].oid, oid)?)
+        w.pending.push(Entry { index: index.clone(), column: w.columns[i].oid.clone(), value: snmp.mock.clone_value(batch[n].value) })
+        w.columns[i].cursor = batch[n].oid.clone()
+        w.columns[i].index = index
+        w.count += 1
+    }
+}
+
+/// Walks several full column OIDs together and returns every row, grouped by index arcs.
+///
+/// Runs a `TableWalker` to the end and holds all of its rows in memory; use `TableWalker`
+/// directly for large tables. If the walk fails, the rows so far are dropped.
+pub fn walk_columns(mut c: snmp.client.Client, columns: Vec<snmp.oid.Oid>) -> TableWalk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let started = c.requests
+    let w = TableWalker.new(c, columns)?
+    let rows: Vec<Row> = []
+    loop {
+        let batch = TableWalker.next(mut w, mut c)?
+        if batch is .None {
+            break
+        }
+        rows.append_move(batch.unwrap_or([]))
+    }
+    TableWalk { rows: rows, requests: c.requests - started }
 }
 
 /// Walks every column under a standard SMI table root and groups the results into rows.
+///
+/// The columns arrive one after another, so this holds the whole table in memory. To stream
+/// rows, name the columns and use `TableWalker`.
 pub fn walk_table_all(mut c: snmp.client.Client, table: snmp.oid.Oid) -> TableWalk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     let walked = snmp.client.walk(mut c, table)?
     let entries: Vec<Entry> = []
@@ -194,67 +337,26 @@ pub fn walk_table_all(mut c: snmp.client.Client, table: snmp.oid.Oid) -> TableWa
     finish_table(move entries, walked.requests)
 }
 
-priv fn walk_columns_next(mut c: snmp.client.Client, columns: Vec<snmp.oid.Oid>, started: u64) -> TableWalk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
-    let entries: Vec<Entry> = []
-    for i in 0..columns.len() {
-        collect_column_next(mut c, columns[i], mut entries)?
-    }
-    finish_table(move entries, c.requests - started)
-}
-
-priv fn collect_column_next(mut c: snmp.client.Client, column: snmp.oid.Oid, mut entries: Vec<Entry>) -> () needs { snmp.transport.Transport } fails { snmp.errors.Error } {
-    let cursor = column.clone()
-    loop {
-        let oids: Vec<snmp.oid.Oid> = []
-        oids.push(cursor.clone())
-        let batch = snmp.client.get_next(mut c, oids)?
-        if batch.len() == 0 {
-            break
-        }
-        for i in 0..batch.len() {
-            let vb_oid = batch[i].oid.clone()
-            if batch[i].value is .EndOfMibView {
-                return ()
-            }
-            if !snmp.oid.is_prefix_of(column, vb_oid) {
-                return ()
-            }
-            if !snmp.oid.less(cursor, vb_oid) {
-                fail snmp.errors.Error.WalkLoop { previous: snmp.oid.format(cursor, true), next: snmp.oid.format(vb_oid, true) }
-            }
-            let idx_arcs = snmp.oid.index_arcs(column, vb_oid)?
-            if entries.len() >= c.options.max_results {
-                fail snmp.errors.Error.TooManyResults(c.options.max_results)
-            }
-            entries.push(Entry {
-                index: snmp.oid.Oid.from_arcs(idx_arcs),
-                column: column.clone(),
-                value: snmp.mock.clone_value(batch[i].value),
-            })
-            cursor = vb_oid
-        }
-        continue
-    }
-}
-
 priv fn finish_table(move entries: Vec<Entry>, requests: u64) -> TableWalk {
-    entries.sort_by { a, b => cmp_entry(a, b) }
+    entries.sort_by { a, b => cmp_entry(b, a) }
     let rows: Vec<Row> = []
-    let i: u64 = 0
-    while i < entries.len() {
-        let index = entries[i].index.clone()
-        let cells: Vec<Cell> = []
-        while i < entries.len() {
-            let same = snmp.oid.cmp(entries[i].index, index) is .Equal
-            if !same {
-                break
-            }
-            cells.push(Cell { column: entries[i].column.clone(), value: snmp.mock.clone_value(entries[i].value) })
-            i += 1
-        }
-        rows.push(Row { index: index, cells: cells })
+    while entries.try_pop() is .Some(entry) {
+        push_cell(mut rows, move entry)
     }
     TableWalk { rows: rows, requests: requests }
+}
+
+// Adds a cell to the last row, or starts a new row when its index differs.
+priv fn push_cell(mut rows: Vec<Row>, move entry: Entry) {
+    let n = rows.len()
+    if n > 0 && snmp.oid.cmp(rows[n - 1].index, entry.index) is .Equal {
+        rows[n - 1].cells.push(Cell { column: entry.column, value: entry.value })
+        return
+    }
+    let cells: Vec<Cell> = []
+    let index = entry.index
+    cells.push(Cell { column: entry.column, value: entry.value })
+    rows.push(Row { index: index, cells: cells })
 }
 
 priv fn cmp_entry(a: Entry, b: Entry) -> Ordering {

@@ -272,6 +272,197 @@ test "late answer to an earlier request is ignored without using an attempt" {
     assert result.2 == "\"core-01\""
 }
 
+test "walk remembers the size that fits after tooBig" {
+    let raw = snmp.transport.Agent.from_mib(big_mib())
+    raw.too_big_over = 4
+    let got = walk_agent(move raw, Options.default())?
+    assert got.count == 60
+    // tooBig at 25, 12, and 6, then 20 replies of 3 and the end of the view.
+    assert got.requests == 24
+}
+
+test "walk stays on GETNEXT after two GETBULK rejections in a row" {
+    let raw = snmp.transport.Agent.from_mib(big_mib())
+    raw.reject_bulk = true
+    let got = walk_agent(move raw, Options.default())?
+    assert got.count == 60
+    assert got.requests == 63
+}
+
+test "walk returns to GETBULK after one rejection" {
+    let raw = snmp.transport.Agent.from_mib(big_mib())
+    raw.reject_bulk_left = 1
+    let got = walk_agent(move raw, Options.default())?
+    assert got.count == 60
+    assert got.requests == 5
+}
+
+test "walk keeps its GETBULK size after one lost reply" {
+    let raw = snmp.transport.Agent.from_mib(big_mib())
+    raw.drop_left = 1
+    let got = walk_agent(move raw, Options.default())?
+    assert got.count == 60
+    // Lost at 25, answered at 12, then two full-size replies.
+    assert got.requests == 4
+}
+
+test "walk learns a smaller GETBULK size when large replies never arrive" {
+    let raw = snmp.transport.Agent.from_mib(big_mib())
+    raw.drop_over_bytes = 300
+    let got = walk_agent(move raw, Options.default())?
+    assert got.count == 60
+    // Two steps lose the 25-value reply. The rest ask for 12 and lose nothing.
+    assert got.requests == 8
+}
+
+test "Walker returns one reply at a time and then .None" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(big_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = sample_client()
+            let w = Walker.new(c, snmp.oid.parse("1.3.6.1.2.1.99")?)
+            assert c.requests == 0
+            let sizes: Vec<u64> = []
+            loop {
+                let batch = Walker.next(mut w, mut c)?
+                if batch is .None {
+                    break
+                }
+                sizes.push(batch.unwrap_or([]).len())
+            }
+            assert Walker.next(mut w, mut c)? is .None
+            (sizes, c.requests, w.count)
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.0 == [25, 25, 10]
+    assert result.1 == 3
+    assert result.2 == 60
+}
+
+test "Walker resumes from the same place after a timeout" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(big_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = Client.new(target(), "public", Options { timeout_ms: 20, retries: 0 })
+            let w = Walker.new(c, snmp.oid.parse("1.3.6.1.2.1.99")?)
+            let first = Walker.next(mut w, mut c)?.unwrap_or([])
+            Shared.with_mutex(agent) { mut a => a.drop_left = 1 }
+            let lost = try Walker.next(mut w, mut c)
+            let second = Walker.next(mut w, mut c)?.unwrap_or([])
+            (first.len(), lost is .Err(.Timeout { .. }), snmp.oid.last_arc(second[0].oid)?)
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.0 == 25
+    assert result.1
+    assert result.2 == 26
+}
+
+test "Walker returns valid varbinds before failing" {
+    let limited = drain(snmp.transport.Agent.from_mib(big_mib()), Options { max_results: 30 })?
+    assert limited.0 == 30
+    assert limited.1 is .Some(.TooManyResults { .. })
+    let raw = snmp.transport.Agent.from_mib(big_mib())
+    raw.non_monotonic = true
+    let looped = drain(move raw, Options.default())?
+    assert looped.0 == 1
+    assert looped.1 is .Some(.WalkLoop { .. })
+}
+
+test "a walk of exactly max_results varbinds succeeds" {
+    let got = walk_agent(snmp.transport.Agent.from_mib(big_mib()), Options { max_results: 60 })?
+    assert got.count == 60
+}
+
+// Runs a `Walker` until it ends or fails: varbinds returned, and the failure if any.
+priv fn drain(move raw: snmp.transport.Agent, opts: Options) -> (u64, Option<snmp.errors.Error>) fails { snmp.errors.Error } {
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = Client.new(target(), "public", opts)
+            let w = Walker.new(c, snmp.oid.parse("1.3.6.1.2.1.99")?)
+            let n: u64 = 0
+            loop {
+                let step = try Walker.next(mut w, mut c)
+                if step is .Err(err) {
+                    break (n, Option.Some(err.clone()))
+                }
+                let batch = step.unwrap_or(.None).unwrap_or([])
+                if batch.len() == 0 {
+                    break (n, Option.None)
+                }
+                n += batch.len()
+            }
+        }
+    }
+    release_agent(move agent)
+    got?
+}
+
+test "retry waits grow by the backoff factor up to the cap" {
+    let d = Options.default()
+    assert Options.attempt_timeout_ms(d, 0) == 2000
+    assert Options.attempt_timeout_ms(d, 1) == 4000
+    assert Options.attempt_timeout_ms(d, 2) == 8000
+    assert Options.attempt_timeout_ms(d, 3) == 10000
+    assert Options.attempt_timeout_ms(d, 500) == 10000
+    let fixed = Options { backoff: 1 }
+    assert Options.attempt_timeout_ms(fixed, 5) == 2000
+    let zero = Options { backoff: 0 }
+    assert Options.attempt_timeout_ms(zero, 5) == 2000
+    let long = Options { timeout_ms: 30000 }
+    assert Options.attempt_timeout_ms(long, 0) == 30000
+    assert Options.attempt_timeout_ms(long, 2) == 30000
+}
+
+test "delay_ms pauses before every request but the first" {
+    let raw = snmp.transport.Agent.from_mib(big_mib())
+    let got = walk_agent(move raw, Options { delay_ms: 60000 })?
+    assert got.count == 60
+    assert got.requests == 3
+    assert got.pauses.len() == 2
+    for ns in got.pauses {
+        assert ns > 0 && ns <= 60_000_000_000
+    }
+}
+
+test "no delay_ms means no pauses" {
+    let got = walk_agent(snmp.transport.Agent.from_mib(big_mib()), Options.default())?
+    assert got.pauses.len() == 0
+}
+
+priv struct Walked {
+    count: u64,
+    requests: u64,
+    pauses: Vec<u64>,
+}
+
+priv fn walk_agent(move raw: snmp.transport.Agent, opts: Options) -> Walked fails { snmp.errors.Error } {
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = Client.new(target(), "public", opts)
+            walk(mut c, snmp.oid.parse("1.3.6.1.2.1.99")?)?
+        }
+    }
+    let pauses = Shared.with_mutex(agent) { mut a => a.pauses.clone() }
+    release_agent(move agent)
+    let walked = got?
+    Walked { count: walked.varbinds.len(), requests: walked.requests, pauses: pauses }
+}
+
+// 60 integers under 1.3.6.1.2.1.99.1.
+priv fn big_mib() -> Vec<snmp.pdu.Varbind> {
+    let mib: Vec<snmp.pdu.Varbind> = []
+    for i in 1..61 {
+        mib.push(snmp.pdu.Varbind { oid: snmp.oid.Oid.from_arcs([1, 3, 6, 1, 2, 1, 99, 1, i.to_u32()]), value: .Integer(i.to_i64()) })
+    }
+    mib
+}
+
 priv fn release_agent(move state: Shared<Mutex<snmp.transport.Agent>>) {
     Shared.release_mutex(move state)
 }

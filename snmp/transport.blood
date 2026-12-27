@@ -9,6 +9,8 @@ pub service Transport {
     fn send(target: std.sys.SocketAddr, request: [u8]) -> () fails { snmp.errors.Error };
     /// Waits up to `timeout_ns` for one response datagram from `target`. `.None` on timeout.
     fn receive(target: std.sys.SocketAddr, timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error };
+    /// Waits `ns` before the next request, for `Options.delay_ms` pacing.
+    fn pause(ns: u64);
     /// One request datagram in, one response datagram out. `.None` means the wait timed out.
     fn exchange(target: std.sys.SocketAddr, request: [u8], timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error } {
         Transport.send(target, request)?
@@ -26,6 +28,10 @@ pub struct Agent {
     pub non_monotonic: bool,
     pub too_big_over: u64,
     pub reject_bulk: bool,
+    /// Answer `tooBig` to requests naming more OIDs than this. `0` accepts any number.
+    pub max_oids: u64,
+    /// GETBULK requests to reject before answering normally.
+    pub reject_bulk_left: u64,
     pub requests: u64,
     pub v3_engine_id: Vec<u8>,
     pub v3_boots: i64,
@@ -37,6 +43,8 @@ pub struct Agent {
     pub v3_priv_key: Vec<u8>,
     pub v3_reply_level: Option<snmp.usm.Level>,
     pub drop_over_bytes: u64,
+    /// Requested pacing waits, recorded instead of slept.
+    pub pauses: Vec<u64>,
     pub duplicate_reply_once: bool,
     pub pending: std.VecDeque<Vec<u8>>,
 }
@@ -56,6 +64,8 @@ pub fn Agent.from_mib(move mib: Vec<snmp.pdu.Varbind>) -> Agent {
         non_monotonic: false,
         too_big_over: 0,
         reject_bulk: false,
+        reject_bulk_left: 0,
+        max_oids: 0,
         requests: 0,
         v3_engine_id: std.bytes.of_str("blood-snmp-v3"),
         v3_boots: 1,
@@ -67,6 +77,7 @@ pub fn Agent.from_mib(move mib: Vec<snmp.pdu.Varbind>) -> Agent {
         v3_priv_key: [],
         v3_reply_level: .None,
         drop_over_bytes: 0,
+        pauses: [],
         duplicate_reply_once: false,
         pending: std.VecDeque.new<Vec<u8>>(),
     }
@@ -109,6 +120,11 @@ pub layer Transport.Memory(move state: Shared<Mutex<Agent>>): Transport {
         let _ = timeout_ns
         Shared.with_mutex(state) { mut agent =>
             std.VecDeque.pop_front(mut agent.pending)
+        }
+    }
+    fn pause(ns: u64) {
+        Shared.with_mutex(state) { mut agent =>
+            agent.pauses.push(ns)
         }
     }
 }

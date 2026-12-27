@@ -7,7 +7,11 @@ test "CLI defaults match the Phase 1 spec" {
     assert a.port == 161
     assert a.timeout_ms == 2000
     assert a.retries == 2
+    assert a.backoff == 2
+    assert a.max_timeout_ms == 10000
+    assert a.delay_ms == 0
     assert a.max_rep == 25
+    assert a.max_results == 10000
     assert !a.no_bulk
     assert !a.get
     assert !a.json
@@ -16,12 +20,16 @@ test "CLI defaults match the Phase 1 spec" {
 }
 
 test "CLI parses community, port, bulk, get, and json flags" {
-    let a = parse_ok(["-c", "private", "-v", "2c", "-p", "1161", "-t", "500", "-r", "1", "--max-rep", "10", "--no-bulk", "--get", "--json", "10.0.0.1", "1.3.6.1.2.1.1.5.0"])?
+    let a = parse_ok(["-c", "private", "-v", "2c", "-p", "1161", "-t", "500", "-r", "1", "--backoff", "3", "--max-timeout", "9000", "--delay-ms", "20", "--max-rep", "10", "--max-results", "250000", "--no-bulk", "--get", "--json", "10.0.0.1", "1.3.6.1.2.1.1.5.0"])?
     assert a.community == "private"
     assert a.port == 1161
     assert a.timeout_ms == 500
     assert a.retries == 1
+    assert a.backoff == 3
+    assert a.max_timeout_ms == 9000
+    assert a.delay_ms == 20
     assert a.max_rep == 10
+    assert a.max_results == 250000
     assert a.no_bulk
     assert a.get
     assert a.json
@@ -49,6 +57,8 @@ test "CLI accepts .1 as a whole-tree walk root" {
 test "error text and summary line" {
     let t = error_text(.Timeout { attempts: 3, target: "10.0.0.1:161" })
     assert t == "bsnmpwalk: timeout: no response from 10.0.0.1:161 after 3 attempts"
+    let m = error_text(.TooManyResults(10000))
+    assert m == "bsnmpwalk: walk stopped at the limit of 10000 objects (raise it with --max-results)"
     let s = summary_line(7, "127.0.0.1", 3, 12_000_000)
     assert s.starts_with("bsnmpwalk: 7 objects from 127.0.0.1 in 3 requests,")
 }
@@ -59,7 +69,15 @@ test "text and JSON formatting of sample varbinds" {
     assert snmp.value.format_line(vb.oid, snmp.mock.clone_value(vb.value)) == ".1.3.6.1.2.1.1.1.0 = STRING: \"MockOS 1.0\""
     let vbs: Vec<snmp.pdu.Varbind> = []
     vbs.push(vb)
-    let js = json_array(vbs)
+    let p = Printer { json: true, count: 0 }
+    let first = Printer.batch(mut p, vbs)
+    let js = "$first${Printer.batch(mut p, vbs)}${Printer.finish(p)}"
+    assert p.count == 2
+    assert js.starts_with("[{")
+    assert js.contains("},{")
+    assert js.ends_with("}]\n")
+    assert Printer.finish(Printer { json: true, count: 0 }) == "[]\n"
+    assert Printer.finish(Printer { json: false, count: 2 }) == ""
     assert js.contains("\"oid\":\".1.3.6.1.2.1.1.1.0\"")
     assert js.contains("\"type\":\"STRING\"")
     assert js.contains("MockOS 1.0")
@@ -78,7 +96,11 @@ test "in-process CLI walk against the live UDP mock responder" {
                 port: port,
                 timeout_ms: 500,
                 retries: 2,
+                backoff: 2,
+                max_timeout_ms: 10000,
+                delay_ms: 0,
                 max_rep: 25,
+                max_results: 10000,
                 bulk: true,
                 no_bulk: false,
                 get: false,
@@ -102,6 +124,50 @@ test "in-process CLI walk against the live UDP mock responder" {
     }
 }
 
+test "in-process CLI walk stops at --max-results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bound = snmp.udp.bind_loopback()?
+        let raw = bound.0
+        let port = bound.1
+        let outcome = scope {
+            let task = fork { serve_system(raw) }
+            let args = Args {
+                community: "public",
+                version: "2c",
+                port: port,
+                timeout_ms: 500,
+                retries: 2,
+                backoff: 2,
+                max_timeout_ms: 10000,
+                delay_ms: 0,
+                max_rep: 25,
+                max_results: 3,
+                bulk: true,
+                no_bulk: false,
+                get: false,
+                json: false,
+                user: "",
+                level: "noAuthNoPriv",
+                auth_proto: "SHA",
+                auth_pass: "",
+                priv_proto: "AES",
+                priv_pass: "",
+                context: "",
+                host: "127.0.0.1",
+                root_oid: .Some("1.3.6.1.2.1.1"),
+            }
+            let status = try run(args)
+            let _ = std.tasks.Task.join_ok(move task)
+            status
+        }
+        assert port > 0
+        assert outcome is .Err(_)
+        if outcome is .Err(err) {
+            assert err is .TooManyResults { .. }
+        }
+    }
+}
+
 test "in-process CLI walk against an IPv6 live UDP mock responder" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let bound = snmp.udp.bind_loopback_v6()?
@@ -115,7 +181,11 @@ test "in-process CLI walk against an IPv6 live UDP mock responder" {
                 port: port,
                 timeout_ms: 500,
                 retries: 2,
+                backoff: 2,
+                max_timeout_ms: 10000,
+                delay_ms: 0,
                 max_rep: 25,
+                max_results: 10000,
                 bulk: true,
                 no_bulk: false,
                 get: false,
