@@ -106,10 +106,13 @@ pub fn walk_columns(mut c: snmp.client.Client, columns: Vec<snmp.oid.Oid>) -> Ta
         for idx in active {
             req_oids.push(cursors[idx].clone())
         }
-        let outcome = try snmp.client.get_bulk(mut c, req_oids, 0, max_rep)
+        // `max_rep` is the total per-request value budget, spread across active columns.
+        let rows = max_rep / active.len()
+        let per_column = if rows == 0 { 1 } else { rows }
+        let outcome = try snmp.client.get_bulk(mut c, req_oids, 0, per_column)
         if outcome is .Err(err) {
             if err is .Snmp { code, .. } {
-                if code == 1 && max_rep > 1 {
+                if code == 1 && per_column > 1 {
                     max_rep = max_rep / 2
                     if max_rep == 0 {
                         max_rep = 1

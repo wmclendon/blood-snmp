@@ -10,7 +10,7 @@ Pinned toolchain: **Blood v0.0.23**. Blood is pre-alpha; APIs can change before 
 
 **Crypto disclaimer:** Blood's `std.crypto` is early pre-alpha and unaudited. SNMPv3 authentication and privacy in this library are not for production security use until that changes. AES-128-CFB uses a pure-Blood AES-128 block encrypt because Blood 0.0.23 does not export a public raw AES block or CFB mode.
 
-This is the `v0.1.0-alpha.5` release. The Git tag is `v0.1.0-alpha.5`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.5`.
+This is the `v0.1.0-alpha.6` release. The Git tag is `v0.1.0-alpha.6`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.6`.
 
 ## Install Blood
 
@@ -96,7 +96,7 @@ Walk policy:
 Table walking:
 
 - `snmp.tables.walk_table(client, table_root, column_arcs)` walks columns under a standard SMI table entry (entry arc `1`), for example `IF_TABLE` columns `[2, 3, 8]`.
-- `snmp.tables.walk_columns(client, column_oids)` takes full column OIDs and fetches multiple columns together with multi-column `GETBULK`.
+- `snmp.tables.walk_columns(client, column_oids)` takes full column OIDs and fetches multiple columns together with multi-column `GETBULK`. `Options.max_rep` is treated as the total per-request value budget and divided across active columns, keeping wide-table responses small.
 - `snmp.tables.walk_table_all(client, table_root)` walks every column under a table root and groups instances into rows.
 - Rows are grouped by instance index arcs (`Row.index`) and cells carry their full column OID (`Cell.column`); sparse rows keep only the cells that exist. If the agent rejects `GETBULK` or `tooBig` cannot be reduced, the walk falls back to per-column `GETNEXT`.
 
@@ -123,14 +123,14 @@ SNMPv3 USM:
 
 ## Depend on `snmp`
 
-Add the library from Git tag `v0.1.0-alpha.5`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
+Add the library from Git tag `v0.1.0-alpha.6`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
 
 ```blood
 Package {
     name: "my-app"
     version: "0.1.0"
     deps: [
-        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.5", path: "snmp" }, caps: [.Net, .Clock] }
+        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.6", path: "snmp" }, caps: [.Net, .Clock] }
     ]
 }
 ```
