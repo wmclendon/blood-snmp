@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- Upgrade the workspace toolchain to Blood `0.0.25` and pin it in `workspace.blood`. The library and `bsnmpwalk` needed no code changes.
+- Vendor the upstream Blood agent skill (tag `v0.0.25`) in `.claude/skills/blood/`.
+- Add GitHub Actions CI: `blood check`, `blood lint`, `blood test`, and a `bsnmpwalk` build on Linux x86-64 and macOS arm64.
+
 ## [0.1.0-alpha.6] - 2026-12-26
 
 - Treat `Options.max_rep` as the total per-request value budget in multi-column table walks, dividing it across active columns so wide tables keep responses under UDP fragmentation limits.
