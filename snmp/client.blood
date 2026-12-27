@@ -9,6 +9,7 @@ pub struct Options {
     pub retries: u64 = 2,
     pub use_bulk: bool = true,
     pub max_rep: u64 = 25,
+    /// Most values one walk may return before it fails with `TooManyResults`.
     pub max_results: u64 = 10000,
     /// Multiplier for the wait after each timeout; `0` or `1` keeps every wait at `timeout_ms`.
     pub backoff: u64 = 2,
@@ -18,8 +19,8 @@ pub struct Options {
     pub delay_ms: u64 = 0,
 }
 
-// GETBULK rejections in a row before a walk stays on GETNEXT. One is often a passing agent error.
-priv const MAX_BULK_REJECTIONS: u64 = 2
+/// GETBULK rejections in a row before a walk stays on GETNEXT. One is often a passing agent error.
+pub const MAX_BULK_REJECTIONS: u64 = 2
 
 /// Result of a finished walk, including how many requests were sent.
 pub struct Walk {
@@ -238,70 +239,123 @@ pub fn get_bulk_shrinking(mut c: Client, oids: Vec<snmp.oid.Oid>, mut reps: u64)
     finish_response(move resp)?
 }
 
-/// Walks `root` and returns varbinds under that subtree.
+/// A subtree walk in progress: one reply's worth of results at a time.
+///
+/// It holds the position and what it has learned about the agent, never past results, so
+/// memory stays flat however large the subtree is. Call `Walker.next` until it returns `.None`.
+pub struct Walker {
+    pub root: snmp.oid.Oid,
+    /// The last OID returned, or `root` before the first.
+    pub cursor: snmp.oid.Oid,
+    /// Varbinds returned so far, checked against `Options.max_results`.
+    pub count: u64,
+    pub done: bool,
+    priv bulk: bool,
+    priv sizer: snmp.bulk.Sizer,
+    priv rejected: u64,
+    priv failure: Option<snmp.errors.Error>,
+}
+
+/// Prepares a walk of `root` with the options of `c`. Sends nothing until `Walker.next`.
+pub fn Walker.new(c: Client, root: snmp.oid.Oid) -> Walker {
+    Walker {
+        root: root.clone(),
+        cursor: root.clone(),
+        count: 0,
+        done: false,
+        bulk: c.options.use_bulk,
+        sizer: snmp.bulk.Sizer.new(c.options.max_rep),
+        rejected: 0,
+        failure: .None,
+    }
+}
+
+/// The next varbinds under the root, never an empty list, or `.None` when the walk is over.
+///
+/// Uses GETBULK by default. After `tooBig`, the rest of the walk uses a smaller
+/// max-repetitions. Each retry after a timeout also asks for less, and two such steps in a row
+/// keep the smaller size. A step the agent rejects uses GETNEXT, and two rejections in a row
+/// keep the rest of the walk on GETNEXT. The walk ends when an OID leaves the subtree, on
+/// `EndOfMibView`, or on an empty response.
+///
+/// Fails with `WalkLoop` when an OID is not greater than the one before it, and with
+/// `TooManyResults` past `Options.max_results`. Valid varbinds from the same reply are returned
+/// first. After `Timeout`, calling again resumes from the same place.
+pub fn Walker.next(mut w: Walker, mut c: Client) -> Option<Vec<snmp.pdu.Varbind>> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    if w.failure is .Some(err) {
+        fail err.clone()
+    }
+    if w.done {
+        return .None
+    }
+    let bulk_batch: Option<Vec<snmp.pdu.Varbind>> = if w.bulk { fetch_bulk(mut c, w.cursor, mut w.sizer)? } else { .None }
+    let batch = if bulk_batch is .Some(vbs) {
+        w.rejected = 0
+        vbs
+    } else {
+        let oids: Vec<snmp.oid.Oid> = []
+        oids.push(w.cursor.clone())
+        let vbs = get_next(mut c, oids)?
+        w.rejected += 1
+        if w.rejected >= MAX_BULK_REJECTIONS {
+            w.bulk = false
+        }
+        vbs
+    }
+    let keep = accept(mut w, batch, c.options.max_results)
+    batch.truncate(keep)
+    if keep > 0 {
+        return .Some(batch)
+    }
+    if w.failure is .Some(err) {
+        fail err.clone()
+    }
+    .None
+}
+
+// Advances `w` over the valid prefix of `batch` and returns its length. Sets `done` or `failure`
+// at the first varbind that ends the walk.
+priv fn accept(mut w: Walker, batch: Vec<snmp.pdu.Varbind>, max_results: u64) -> u64 {
+    for i in 0..batch.len() {
+        let oid: view snmp.oid.Oid = batch[i].oid
+        if batch[i].value is .EndOfMibView || !snmp.oid.is_prefix_of(w.root, oid) {
+            w.done = true
+            return i
+        }
+        // The first varbind has no predecessor to compare with.
+        if w.count > 0 && !snmp.oid.less(w.cursor, oid) {
+            w.failure = .Some(snmp.errors.Error.WalkLoop { previous: snmp.oid.format(w.cursor, true), next: snmp.oid.format(oid, true) })
+            return i
+        }
+        if w.count >= max_results {
+            w.failure = .Some(snmp.errors.Error.TooManyResults(max_results))
+            return i
+        }
+        w.cursor = batch[i].oid.clone()
+        w.count += 1
+    }
+    if batch.len() == 0 {
+        w.done = true
+    }
+    batch.len()
+}
+
+/// Walks `root` and returns every varbind under that subtree.
 ///
 /// A one-arc root such as `.1` walks every object under that arc, matching
-/// `snmpwalk host .1` for the whole SNMP tree. Uses GETBULK by default. After
-/// `tooBig`, the rest of the walk uses a smaller max-repetitions. Each retry
-/// after a timeout also asks for less, and two such steps in a row keep the
-/// smaller size. A step the agent rejects uses GETNEXT, and two rejections in a
-/// row keep the rest of the walk on GETNEXT. Every returned OID must be strictly
-/// greater than the previous one; otherwise the walk stops with `WalkLoop`. The walk
-/// ends when an OID leaves the subtree, on `EndOfMibView`, or when a response
-/// is empty.
+/// `snmpwalk host .1` for the whole SNMP tree. Runs a `Walker` to the end and holds all of its
+/// results in memory; use `Walker` directly for large subtrees. If the walk fails, the results
+/// so far are dropped.
 pub fn walk(mut c: Client, root: snmp.oid.Oid) -> Walk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     let started = c.requests
+    let w = Walker.new(c, root)
     let out: Vec<snmp.pdu.Varbind> = []
-    let cursor = root.clone()
-    let prev: Option<snmp.oid.Oid> = .None
-    let bulk = c.options.use_bulk
-    let sizer = snmp.bulk.Sizer.new(c.options.max_rep)
-    let rejected: u64 = 0
     loop {
-        if out.len() >= c.options.max_results {
-            fail snmp.errors.Error.TooManyResults(c.options.max_results)
-        }
-        let bulk_batch: Option<Vec<snmp.pdu.Varbind>> = if bulk { fetch_bulk(mut c, cursor, mut sizer)? } else { .None }
-        let batch = if bulk_batch is .Some(vbs) {
-            rejected = 0
-            vbs
-        } else {
-            rejected += 1
-            if rejected >= MAX_BULK_REJECTIONS {
-                bulk = false
-            }
-            let oids: Vec<snmp.oid.Oid> = []
-            oids.push(cursor.clone())
-            get_next(mut c, oids)?
-        }
-        if batch.len() == 0 {
+        let batch = Walker.next(mut w, mut c)?
+        if batch is .None {
             break
         }
-        let stop = for vb in batch {
-            if vb.value is .EndOfMibView {
-                break true
-            }
-            if !snmp.oid.is_prefix_of(root, vb.oid) {
-                break true
-            }
-            if prev is .Some(p) {
-                if !snmp.oid.less(p, vb.oid) {
-                    fail snmp.errors.Error.WalkLoop { previous: snmp.oid.format(p, true), next: snmp.oid.format(vb.oid, true) }
-                }
-            }
-            prev = .Some(vb.oid.clone())
-            cursor = vb.oid.clone()
-            out.push(snmp.pdu.Varbind { oid: vb.oid.clone(), value: snmp.mock.clone_value(vb.value) })
-            if out.len() >= c.options.max_results {
-                fail snmp.errors.Error.TooManyResults(c.options.max_results)
-            }
-        } else {
-            false
-        }
-        if stop {
-            break
-        }
-        continue
+        out.append_move(batch.unwrap_or([]))
     }
     Walk { varbinds: out, requests: c.requests - started }
 }

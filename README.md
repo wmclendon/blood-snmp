@@ -91,9 +91,30 @@ Walk policy:
 - On `tooBig`, the walk halves its repetition count and keeps the smaller one.
 - After a timeout, each `GETBULK` retry asks for half as much. Two such steps in a row keep the smaller size for the rest of the walk, so one lost packet does not.
 - If the agent errors on `GETBULK`, that step uses `GETNEXT`. Two errors in a row keep the rest of the walk on `GETNEXT`.
-- A walk that reaches `max_results` (10000) fails with `TooManyResults` and returns nothing. The limit bounds memory in the caller; it does not protect the device.
+- A walk with more than `max_results` values (10000) fails with `TooManyResults`. The limit guards the caller; it does not protect the device.
 - The walk stops when an OID leaves the subtree, on `EndOfMibView`, or on an empty response.
 - Every returned OID must be strictly greater than the previous one. A non-monotonic agent fails with `WalkLoop`.
+
+Streaming:
+
+- `walk`, `walk_table`, and `walk_columns` hold every result in memory and return nothing if the walk fails.
+- `snmp.client.Walker` and `snmp.tables.TableWalker` return one small batch at a time and keep none of them, so memory stays flat for any table size. `TableWalker` returns complete rows in index order.
+- Results already returned are yours even if the walk fails later. After a `Timeout`, calling `next` again resumes from the same place.
+
+```blood
+let w = snmp.client.Walker.new(c, root)
+loop {
+    let batch = snmp.client.Walker.next(mut w, mut c)?
+    if batch is .None {
+        break
+    }
+    for vb in batch.unwrap_or([]) {
+        let line = snmp.value.format_line(vb.oid, snmp.mock.clone_value(vb.value))
+    }
+}
+```
+
+Polling many devices is the application's job: give each worker its own `Transport.Live()` and `Client`. See `skills/blood-snmp/SKILL.md` for an example.
 
 Polling load:
 
@@ -111,7 +132,7 @@ Table walking:
 - `snmp.tables.walk_table(client, table_root, column_arcs)` walks columns under a standard SMI table entry (entry arc `1`), for example `IF_TABLE` columns `[2, 3, 8]`.
 - `snmp.tables.walk_columns(client, column_oids)` takes full column OIDs and fetches multiple columns together with multi-column `GETBULK`. `Options.max_rep` is treated as the total per-request value budget and divided across active columns, keeping wide-table responses small.
 - `snmp.tables.walk_table_all(client, table_root)` walks every column under a table root and groups instances into rows.
-- Rows are grouped by instance index arcs (`Row.index`) and cells carry their full column OID (`Cell.column`); sparse rows keep only the cells that exist. If the agent rejects `GETBULK` or `tooBig` cannot be reduced, the walk falls back to per-column `GETNEXT`.
+- Rows are grouped by instance index arcs (`Row.index`) and cells carry their full column OID (`Cell.column`); sparse rows keep only the cells that exist. If the agent rejects `GETBULK` or `tooBig` cannot be reduced, the walk continues with `GETNEXT` from where it was, asking for fewer columns at once if it must.
 
 ```blood
 let table = snmp.tables.parse_root(snmp.tables.IF_TABLE)?
@@ -214,7 +235,7 @@ Passphrases can also come from `SNMP_AUTH_PASS` and `SNMP_PRIV_PASS` when `-A` /
 | `--max-timeout` | `10000` | Longest wait backoff may reach, in milliseconds |
 | `--delay-ms` | `0` | Pause between requests, in milliseconds |
 | `--max-rep` | `25` | `GETBULK` max-repetitions |
-| `--max-results` | `10000` | Stop a walk with an error, printing no objects, at this many objects |
+| `--max-results` | `10000` | Fail a walk that has more objects than this |
 | `--bulk` | on | Use `GETBULK` walking |
 | `--no-bulk` | off | Force `GETNEXT` walking |
 | `--get` | off | Single `GET` of the given OID |
@@ -236,7 +257,7 @@ Text output is `net-snmp`-familiar:
 .1.3.6.1.2.1.1.3.0 = Timeticks: (123456) 0:20:34.56
 ```
 
-A summary line goes to stderr. Exit status is `0` on success and `1` on failure. `-h` exits `0`.
+Walks print as replies arrive, so a walk that fails has already printed the objects before the failure. Check the exit status: `0` on success and `1` on failure. With `--json`, a failed walk leaves the array unclosed so it does not parse as complete. A summary line goes to stderr on success. `-h` exits `0`.
 
 `--version` prints the program version. SNMP version is `-v` / `--snmp-version`, because Blood's CLI derive reserves `--version`.
 
@@ -257,7 +278,7 @@ Blood packages keep sources at the package root (`blood new --lib`), not under `
 - Read-only: no `SET`, traps, or informs.
 - SNMPv3 privacy is AES-128 only. DES is not implemented.
 - Community strings and `noAuthNoPriv` payloads travel without encryption. Do not log secrets.
-- One request at a time per client.
+- One request at a time per client. `walk_table_all` cannot stream.
 - Receive timeouts use a non-blocking socket plus `std.sys.Poll`; Blood 0.0.25 has no public `SO_RCVTIMEO` setter.
 - Blood 0.0.25 `std.crypto` publishes HMAC-SHA1/SHA-256 and MD5, but not HMAC-MD5 or raw AES. This library builds HMAC-MD5 from MD5 and implements AES-128-CFB in pure Blood.
 

@@ -5,7 +5,7 @@ description: Poll SNMP devices from Blood code with the `snmp` package (blood-sn
 
 # blood-snmp
 
-Read-only SNMPv2c and SNMPv3 client in pure Blood: GET, GETNEXT, GETBULK, subtree walks, and table walks grouped into rows. There is no SET, trap, or inform support.
+Read-only SNMPv2c and SNMPv3 client in pure Blood: GET, GETNEXT, GETBULK, subtree walks, and table walks grouped into rows, all at once or streamed. There is no SET, trap, or inform support.
 
 This covers using the library. For Blood itself, use the `blood` skill or `blood guide`. For exact signatures, run `blood map --sig 'snmp.client.*'` (also `snmp.tables.*`, `snmp.oid.*`, `snmp.value.*`).
 
@@ -15,7 +15,7 @@ This covers using the library. For Blood itself, use the `blood` skill or `blood
 Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "TAG", path: "snmp" }, caps: [.Net, .Clock] }
 ```
 
-Use the newest release tag, then run `blood pkg lock`. `.Net` and `.Clock` are the only capabilities it needs. `backoff`, `max_timeout_ms`, and `delay_ms` need a release after `v0.1.0-alpha.6`.
+Use the newest release tag, then run `blood pkg lock`. `.Net` and `.Clock` are the only capabilities it needs. `Walker`, `TableWalker`, `backoff`, `max_timeout_ms`, and `delay_ms` need a release after `v0.1.0-alpha.6`.
 
 ## Example
 
@@ -78,10 +78,75 @@ For SNMPv3, build the config with `Config.v3(target, user, level, auth_proto, au
 | Columns from different tables with the same index | `snmp.tables.walk_columns(mut c, column_oids)` |
 | A whole table | `snmp.tables.walk_table_all(mut c, table)` |
 | A whole subtree, as a flat list | `snmp.client.walk(mut c, root)` |
+| Large tables, or many devices at once | `snmp.tables.TableWalker` or `snmp.client.Walker` (see Stream results) |
 
 Prefer `walk_table` with only the columns you use. It is the biggest saving for both sides.
 
 `walk_table` takes the table OID (`ifTable`), not the entry OID (`ifEntry`), and adds the entry arc `1` itself. Table roots in `snmp.tables`: `SYSTEM`, `IF_TABLE`, `IF_X_TABLE`, `IP_ADDR_TABLE`, `IP_NET_TO_MEDIA` (ARP), `DOT1D_TP_FDB` (MACs), `LLDP_REM_TABLE`, `CDP_CACHE_TABLE`.
+
+## Stream results
+
+The `walk*` functions hold every result in memory. A walker returns one small batch at a time and keeps none of them, so memory stays flat for any table size. Use one for MAC, ARP, and route tables, and whenever many devices are polled at once.
+
+```blood
+/// Stores each MAC row as it arrives and returns how many there were.
+pub fn store_macs(mut c: snmp.client.Client) -> u64 needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let table = snmp.tables.parse_root(snmp.tables.DOT1D_TP_FDB)?
+    let w = snmp.tables.TableWalker.new(c, snmp.tables.columns_from_table(table, [2, 3]))?  // port, status
+    let n: u64 = 0
+    loop {
+        let batch = snmp.tables.TableWalker.next(mut w, mut c)?
+        if batch is .None {
+            break
+        }
+        for row in batch.unwrap_or([]) {
+            // `save` is your own code. Polling waits until it returns.
+            save(row)
+            n += 1
+        }
+    }
+    n
+}
+```
+
+- `TableWalker` returns complete rows in index order. It needs the columns named; `walk_table_all` cannot stream.
+- `snmp.client.Walker.new(c, root)` and `Walker.next(mut w, mut c)` do the same for a flat subtree.
+- A walk can fail after you have stored some rows. Write them under a poll ID and treat them as current only after `.None`. Otherwise a timeout looks like deleted MACs.
+- After `.Timeout`, calling `next` again resumes from the same place. Other failures are final for that walker.
+- Stop early by not calling `next` again. There is nothing to close.
+- `max_results` still applies, as a guard against runaway walks. Raise it, or set `std.u64.MAX` for no limit.
+
+## Poll many devices
+
+The library polls one device per `Client`, one request at a time. Scheduling, worker counts, per-device intervals, and backing off from dead devices belong to the application. Give each concurrent worker its own `Transport.Live()` and `Client`:
+
+```blood
+/// Polls every host, at most 32 at a time.
+pub fn poll_all(hosts: Vec<str>) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    std.tasks.for_n_unordered(hosts.len(), 32) { i =>
+        try {
+            let _ = poll_macs(hosts[i])?
+        } catch {
+            err => std.sys.Stdio.eprintln("${hosts[i]}: $err"),
+        }
+    }
+}
+
+fn poll_macs(host: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { snmp.errors.Error } {
+    let cfg = snmp.client.Config.v2c(snmp.udp.resolve(host, 161)?, "public")
+    cfg.options = snmp.client.Options { max_results: 500000, delay_ms: 20 }
+    provide { snmp.transport.Transport.Live() } {
+        let c = snmp.client.Client.open(cfg)?
+        store_macs(mut c)?
+    }
+}
+```
+
+- Put `provide` in a function the worker calls, as in `poll_macs`. The compiler refuses it directly inside a parallel closure, and refuses to share one `Transport` between tasks.
+- `main` provides `std.tasks.PoolTasks`. A worker blocks a thread while it waits for replies.
+- `for_n_unordered` runs at most 64 at once, whatever limit you pass. Separate `fork`s go higher (100 is tested).
+- Handle errors inside the worker, so one dead device doesn't stop the rest.
+- Never poll one device from two workers. Pacing is per `Client`.
 
 ## Read results
 
@@ -104,14 +169,14 @@ Set the fields you need in `Options { .. }`; the rest keep these defaults.
 | `delay_ms` | 0 | Quiet time before each request |
 | `use_bulk` | true | GETBULK. `false` forces GETNEXT |
 | `max_rep` | 25 | Values per GETBULK, shared across the columns of a table walk |
-| `max_results` | 10000 | A walk fails with `TooManyResults` at this many values |
+| `max_results` | 10000 | A walk fails with `TooManyResults` past this many values |
 
 An unreachable device takes 2 + 4 + 8 = 14 seconds to fail with the defaults. For reachability sweeps, use `retries: 0` or `backoff: 1`.
 
 ## Large or busy devices
 
-- **Raise `max_results`.** It counts values, not rows: 5,000 MACs with 3 columns are 15,000. It protects this process, not the device. A walk that reaches it fails and returns nothing, so set it well above what you expect. Results are held in memory until the walk ends.
-- **Set `delay_ms`** (10 to 50 is a reasonable start) to limit device CPU. Pacing is per `Client`, so two clients polling one device do not coordinate. Use one client per device.
+- **Raise `max_results`.** It counts values, not rows: 5,000 MACs with 3 columns are 15,000. It protects this process, not the device. A `walk*` call that passes it returns nothing, so set it well above what you expect.
+- **Set `delay_ms`** (10 to 50 is a reasonable start) to limit device CPU.
 - **Reuse the client** for every walk of a device. SNMPv3 discovery and key derivation then happen once.
 - **For slow agents,** raise `timeout_ms` and lower `max_rep`.
 - **Do not add your own retry or resize loop.** Walks already ask for less after `tooBig` and repeated timeouts, and use GETNEXT when GETBULK is rejected.

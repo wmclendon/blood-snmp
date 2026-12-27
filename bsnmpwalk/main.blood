@@ -22,7 +22,7 @@ pub struct Args {
     delay_ms: u64,
     @cli.Command(long: "max-rep", default: "25", help: "GETBULK max-repetitions")
     max_rep: u64,
-    @cli.Command(long: "max-results", default: "10000", help: "Stop a walk with an error at this many objects")
+    @cli.Command(long: "max-results", default: "10000", help: "Fail a walk that has more objects than this")
     max_results: u64,
     @cli.Command(long: "bulk", help: "Use GETBULK walking (default)")
     bulk: bool,
@@ -95,50 +95,67 @@ pub fn run(args: Args) -> u8 needs { std.sys.Host } fails { snmp.errors.Error } 
         delay_ms: args.delay_ms,
     }
     let started = std.sys.Clock.now()
-    let outcome = provide { snmp.transport.Transport.Live() } {
+    let printer = Printer { json: args.json, count: 0 }
+    let requests = provide { snmp.transport.Transport.Live() } {
         let c = make_client(target, args, opts)?
         if args.get {
             let oids: Vec<snmp.oid.Oid> = []
             oids.push(root)
-            let vbs = snmp.client.get(mut c, oids)?
-            snmp.client.Walk { varbinds: vbs, requests: c.requests }
+            write_text(Printer.batch(mut printer, snmp.client.get(mut c, oids)?))?
         } else {
-            snmp.client.walk(mut c, root)?
+            let walker = snmp.client.Walker.new(c, root)
+            loop {
+                let batch = snmp.client.Walker.next(mut walker, mut c)?
+                if batch is .None {
+                    break
+                }
+                write_text(Printer.batch(mut printer, batch.unwrap_or([])))?
+            }
         }
+        c.requests
     }
+    write_text(Printer.finish(printer))?
     let elapsed_ns = std.sys.Clock.now() - started
-    print_results(outcome.varbinds, args.json)?
-    let summary = summary_line(outcome.varbinds.len(), args.host, outcome.requests, elapsed_ns)
+    let summary = summary_line(printer.count, args.host, requests, elapsed_ns)
     std.sys.Stdio.eprintln(summary)
     0
 }
 
-priv fn print_results(vbs: Vec<snmp.pdu.Varbind>, json: bool) -> u8 needs { std.sys.Stdio } fails { snmp.errors.Error } {
-    if json {
-        let text = json_array(vbs)
-        try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => fail snmp.errors.network("stdout") }
-        try { std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => fail snmp.errors.network("stdout") }
-        return 0
-    }
-    for vb in vbs {
-        let line = snmp.value.format_line(vb.oid, snmp.mock.clone_value(vb.value))
-        line.push("\n")
-        try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => fail snmp.errors.network("stdout") }
-    }
-    0
+/// Formats results batch by batch. A JSON array is closed only by `Printer.finish`, so output
+/// cut short by a failed walk does not parse as complete.
+@derive(Copy)
+pub struct Printer {
+    pub json: bool,
+    /// Objects formatted so far.
+    pub count: u64,
 }
 
-/// JSON array of `{oid, type, value}` objects.
-pub fn json_array(vbs: Vec<snmp.pdu.Varbind>) -> str {
-    let out = "["
-    for i in 0..vbs.len() {
-        if i > 0 {
-            out.push(",")
+/// Text for the next results.
+pub fn Printer.batch(mut p: Printer, vbs: Vec<snmp.pdu.Varbind>) -> str {
+    let out = ""
+    for vb in vbs {
+        if p.json {
+            out.push(if p.count == 0 { "[" } else { "," })
+            out.push(json_one(vb))
+        } else {
+            out.push(snmp.value.format_line(vb.oid, snmp.mock.clone_value(vb.value)))
+            out.push("\n")
         }
-        out.push(json_one(vbs[i]))
+        p.count += 1
     }
-    out.push("]")
     out
+}
+
+/// Text that ends the output.
+pub fn Printer.finish(p: Printer) -> str {
+    if !p.json {
+        return ""
+    }
+    if p.count == 0 { "[]\n" } else { "]\n" }
+}
+
+priv fn write_text(text: str) -> () needs { std.sys.Stdio } fails { snmp.errors.Error } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => fail snmp.errors.network("stdout") }
 }
 
 priv fn json_one(vb: snmp.pdu.Varbind) -> str {
@@ -369,7 +386,7 @@ pub fn error_text(err: snmp.errors.Error) -> str {
             s
         },
         .TooManyResults { max } => {
-            let s = "bsnmpwalk: walk reached the limit of "
+            let s = "bsnmpwalk: walk stopped at the limit of "
             s.push_u64(max)
             s.push(" objects (raise it with --max-results)")
             s

@@ -28,6 +28,8 @@ pub struct Agent {
     pub non_monotonic: bool,
     pub too_big_over: u64,
     pub reject_bulk: bool,
+    /// Answer `tooBig` to requests naming more OIDs than this. `0` accepts any number.
+    pub max_oids: u64,
     /// GETBULK requests to reject before answering normally.
     pub reject_bulk_left: u64,
     pub requests: u64,
@@ -63,6 +65,7 @@ pub fn Agent.from_mib(move mib: Vec<snmp.pdu.Varbind>) -> Agent {
         too_big_over: 0,
         reject_bulk: false,
         reject_bulk_left: 0,
+        max_oids: 0,
         requests: 0,
         v3_engine_id: std.bytes.of_str("blood-snmp-v3"),
         v3_boots: 1,

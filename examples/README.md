@@ -1,6 +1,6 @@
 # Library examples
 
-These snippets are also covered by `snmp/api_tests.blood`.
+Most of these snippets are covered by `snmp/api_tests.blood` and `snmp/table_tests.blood`.
 
 ## SNMPv2c walk of `system`
 
@@ -13,6 +13,22 @@ provide { snmp.transport.Transport.Live() } {
     let walked = snmp.client.walk(mut c, root)?
     for vb in walked.varbinds {
         let line = snmp.value.format_line(vb.oid, snmp.mock.clone_value(vb.value))
+    }
+}
+```
+
+## Streaming a large table
+
+```blood
+let table = snmp.tables.parse_root(snmp.tables.DOT1D_TP_FDB)?
+let w = snmp.tables.TableWalker.new(c, snmp.tables.columns_from_table(table, [2, 3]))?
+loop {
+    let batch = snmp.tables.TableWalker.next(mut w, mut c)?
+    if batch is .None {
+        break
+    }
+    for row in batch.unwrap_or([]) {
+        let mac = snmp.oid.format(row.index, false)
     }
 }
 ```

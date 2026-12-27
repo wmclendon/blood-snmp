@@ -58,7 +58,7 @@ test "error text and summary line" {
     let t = error_text(.Timeout { attempts: 3, target: "10.0.0.1:161" })
     assert t == "bsnmpwalk: timeout: no response from 10.0.0.1:161 after 3 attempts"
     let m = error_text(.TooManyResults(10000))
-    assert m == "bsnmpwalk: walk reached the limit of 10000 objects (raise it with --max-results)"
+    assert m == "bsnmpwalk: walk stopped at the limit of 10000 objects (raise it with --max-results)"
     let s = summary_line(7, "127.0.0.1", 3, 12_000_000)
     assert s.starts_with("bsnmpwalk: 7 objects from 127.0.0.1 in 3 requests,")
 }
@@ -69,7 +69,15 @@ test "text and JSON formatting of sample varbinds" {
     assert snmp.value.format_line(vb.oid, snmp.mock.clone_value(vb.value)) == ".1.3.6.1.2.1.1.1.0 = STRING: \"MockOS 1.0\""
     let vbs: Vec<snmp.pdu.Varbind> = []
     vbs.push(vb)
-    let js = json_array(vbs)
+    let p = Printer { json: true, count: 0 }
+    let first = Printer.batch(mut p, vbs)
+    let js = "$first${Printer.batch(mut p, vbs)}${Printer.finish(p)}"
+    assert p.count == 2
+    assert js.starts_with("[{")
+    assert js.contains("},{")
+    assert js.ends_with("}]\n")
+    assert Printer.finish(Printer { json: true, count: 0 }) == "[]\n"
+    assert Printer.finish(Printer { json: false, count: 2 }) == ""
     assert js.contains("\"oid\":\".1.3.6.1.2.1.1.1.0\"")
     assert js.contains("\"type\":\"STRING\"")
     assert js.contains("MockOS 1.0")
