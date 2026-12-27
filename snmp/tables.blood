@@ -91,7 +91,7 @@ pub fn walk_columns(mut c: snmp.client.Client, columns: Vec<snmp.oid.Oid>) -> Ta
         cursors.push(col.clone())
         done.push(false)
     }
-    let max_rep = if c.options.max_rep == 0 { 1 } else { c.options.max_rep }
+    let sizer = snmp.bulk.Sizer.new(c.options.max_rep)
     loop {
         let active: Vec<u64> = []
         for i in 0..columns.len() {
@@ -106,23 +106,22 @@ pub fn walk_columns(mut c: snmp.client.Client, columns: Vec<snmp.oid.Oid>) -> Ta
         for idx in active {
             req_oids.push(cursors[idx].clone())
         }
-        // `max_rep` is the total per-request value budget, spread across active columns.
-        let rows = max_rep / active.len()
+        // The size is the total per-request value budget, spread across active columns.
+        let rows = sizer.size / active.len()
         let per_column = if rows == 0 { 1 } else { rows }
-        let outcome = try snmp.client.get_bulk(mut c, req_oids, 0, per_column)
+        let used = per_column
+        let outcome = try snmp.client.get_bulk_shrinking(mut c, req_oids, mut used)
         if outcome is .Err(err) {
             if err is .Snmp { code, .. } {
-                if code == 1 && per_column > 1 {
-                    max_rep = max_rep / 2
-                    if max_rep == 0 {
-                        max_rep = 1
-                    }
+                if code == 1 && used > 1 {
+                    snmp.bulk.Sizer.too_big(mut sizer, used * active.len())
                     continue
                 }
                 return walk_columns_next(mut c, columns, started)?
             }
             fail err.clone()
         }
+        snmp.bulk.Sizer.answered(mut sizer, per_column * active.len(), used * active.len())
         let batch = outcome.unwrap_or([])
         if batch.len() == 0 {
             break

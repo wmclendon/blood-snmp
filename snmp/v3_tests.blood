@@ -111,6 +111,22 @@ test "v3 client resynchronizes after a notInTimeWindow Report" {
     assert vbs[0].value is .OctetString(_)
 }
 
+test "v3 authPriv walk shrinks GETBULK when large replies are lost" {
+    let raw = auth_priv_agent()?
+    raw.drop_over_bytes = 260
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = snmp.client.Client.v3(target(), "v3authprivsha", .AuthPriv, .Sha1, "authpass1234", .Aes128, "privpass1234", "", snmp.client.Options.default())
+            snmp.client.walk(mut c, snmp.oid.parse("1.3.6.1.2.1.1")?)?
+        }
+    }
+    Shared.release_mutex(move agent)
+    let walked = got?
+    assert walked.varbinds.len() == 7
+    assert walked.requests > 2
+}
+
 test "v3 late answer during discovery is ignored without using an attempt" {
     let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
     raw.duplicate_reply_once = true

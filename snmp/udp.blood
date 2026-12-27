@@ -51,6 +51,9 @@ pub layer snmp.transport.Transport.Live(): snmp.transport.Transport needs { std.
         let _ = std.os.into_raw(move fd)
         try { outcome? } catch { err => fail io_error(err) }
     }
+    fn pause(ns: u64) {
+        std.sys.Clock.sleep(std.time.nanos(ns))
+    }
 }
 
 priv fn live_socket(state: Shared<Mutex<LiveSocks>>, target: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { snmp.errors.Error } {

@@ -1,0 +1,22 @@
+namespace snmp.bulk
+
+test "one lossy request keeps the size, two in a row shrink it" {
+    let s = Sizer.new(25)
+    Sizer.answered(mut s, 25, 12)
+    assert s.size == 25
+    Sizer.answered(mut s, 25, 25)
+    Sizer.answered(mut s, 25, 12)
+    assert s.size == 25
+    Sizer.answered(mut s, 25, 6)
+    assert s.size == 6
+}
+
+test "tooBig shrinks the size at once and never below one" {
+    let s = Sizer.new(5)
+    Sizer.too_big(mut s, 5)
+    assert s.size == 2
+    Sizer.too_big(mut s, 2)
+    Sizer.too_big(mut s, 1)
+    assert s.size == 1
+    assert Sizer.new(0).size == 1
+}

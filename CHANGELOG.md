@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- `walk` now remembers what the agent accepts: the smaller size after `tooBig`, and `GETNEXT` after two `GETBULK` errors in a row. Before, it relearned both at every step, sending up to four times the requests.
+- Walks and `walk_columns` halve `GETBULK` on each retry after a timeout, and keep the smaller size after two such steps in a row.
+- Retry waits now grow after each timeout. Configure them with `Options.backoff` (default `2`; `1` restores fixed waits) and `Options.max_timeout_ms` (default `10000`). With the defaults, an unreachable device takes 14 seconds to fail instead of 6.
+- Add `Options.delay_ms` to pause between requests. Custom `Transport` layers must implement the new `pause` operation.
+- Add `bsnmpwalk --backoff`, `--max-timeout`, and `--delay-ms`.
+- Add an agent skill for using the library in `skills/blood-snmp/`.
+- Add `bsnmpwalk --max-results` (default `10000`) to raise or lower the walk object limit per run, and name the flag in the error shown when a walk reaches it.
 - Upgrade the workspace toolchain to Blood `0.0.25` and pin it in `workspace.blood`. The library and `bsnmpwalk` needed no code changes.
 - Vendor the upstream Blood agent skill (tag `v0.0.25`) in `.claude/skills/blood/`.
 - Add GitHub Actions CI: `blood check`, `blood lint`, `blood test`, and a `bsnmpwalk` build on Linux x86-64 and macOS arm64.

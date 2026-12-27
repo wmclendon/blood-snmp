@@ -10,7 +10,16 @@ pub struct Options {
     pub use_bulk: bool = true,
     pub max_rep: u64 = 25,
     pub max_results: u64 = 10000,
+    /// Multiplier for the wait after each timeout; `0` or `1` keeps every wait at `timeout_ms`.
+    pub backoff: u64 = 2,
+    /// Longest wait `backoff` may reach. Never shortens `timeout_ms` itself.
+    pub max_timeout_ms: u64 = 10000,
+    /// Minimum quiet time between the last datagram and the next request. `0` disables pacing.
+    pub delay_ms: u64 = 0,
 }
+
+// GETBULK rejections in a row before a walk stays on GETNEXT. One is often a passing agent error.
+priv const MAX_BULK_REJECTIONS: u64 = 2
 
 /// Result of a finished walk, including how many requests were sent.
 pub struct Walk {
@@ -64,11 +73,12 @@ pub struct Client {
     pub priv_key: Vec<u8>,
     pub next_msg_id: i64,
     pub salt_counter: u64,
+    pub last_io_ns: u64,
 }
 
 /// Default options matching `bsnmpwalk`.
 pub fn Options.default() -> Options {
-    Options { timeout_ms: 2000, retries: 2, use_bulk: true, max_rep: 25, max_results: 10000 }
+    Options { timeout_ms: 2000, retries: 2, use_bulk: true, max_rep: 25, max_results: 10000, backoff: 2, max_timeout_ms: 10000, delay_ms: 0 }
 }
 
 /// Builds an SNMPv2c client. Request ids start at 1.
@@ -94,6 +104,7 @@ pub fn Client.new(target: std.sys.SocketAddr, community: str, options: Options) 
         priv_key: [],
         next_msg_id: 1,
         salt_counter: 1,
+        last_io_ns: 0,
     }
 }
 
@@ -175,13 +186,14 @@ pub fn Client.v3(target: std.sys.SocketAddr, user: str, level: snmp.usm.Level, a
         priv_key: [],
         next_msg_id: 1,
         salt_counter: 1,
+        last_io_ns: 0,
     }
 }
 
 /// GET of one or more OIDs.
 pub fn get(mut c: Client, oids: Vec<snmp.oid.Oid>) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     let pdu = snmp.pdu.request(.Get, take_id(mut c), oids, 0, 0)
-    let resp = exchange_pdu(mut c, pdu)?
+    let resp = exchange_pdu(mut c, mut pdu, false)?
     finish_response(move resp)?
 }
 
@@ -205,27 +217,36 @@ pub fn get_one(mut c: Client, move oid: snmp.oid.Oid) -> snmp.pdu.Varbind needs 
 /// GETNEXT of one or more OIDs.
 pub fn get_next(mut c: Client, oids: Vec<snmp.oid.Oid>) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     let pdu = snmp.pdu.request(.GetNext, take_id(mut c), oids, 0, 0)
-    let resp = exchange_pdu(mut c, pdu)?
+    let resp = exchange_pdu(mut c, mut pdu, false)?
     finish_response(move resp)?
 }
 
 /// GETBULK. `non_repeaters` and `max_repetitions` occupy the error-status/index fields.
 pub fn get_bulk(mut c: Client, oids: Vec<snmp.oid.Oid>, non_repeaters: u64, max_repetitions: u64) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     let pdu = snmp.pdu.request(.GetBulk, take_id(mut c), oids, non_repeaters.to_i64(), max_repetitions.to_i64())
-    let resp = exchange_pdu(mut c, pdu)?
+    let resp = exchange_pdu(mut c, mut pdu, false)?
     if resp.error_status != 0 {
         fail snmp.errors.Error.Snmp { status: snmp.pdu.status_name(resp.error_status), code: resp.error_status, index: resp.error_index.to_u64() }
     }
     resp.varbinds
 }
 
+/// GETBULK whose `reps` is halved on each retransmission, in case the reply is what gets lost.
+/// `reps` returns the last count sent. Used by table walks; prefer `get_bulk` for one request.
+pub fn get_bulk_shrinking(mut c: Client, oids: Vec<snmp.oid.Oid>, mut reps: u64) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let resp = exchange_bulk(mut c, oids, mut reps)?
+    finish_response(move resp)?
+}
+
 /// Walks `root` and returns varbinds under that subtree.
 ///
 /// A one-arc root such as `.1` walks every object under that arc, matching
-/// `snmpwalk host .1` for the whole SNMP tree. Uses GETBULK by default. On
-/// `tooBig`, retries with a smaller max-repetitions. If the agent errors on
-/// GETBULK, falls back to GETNEXT. Every returned OID must be strictly greater
-/// than the previous one; otherwise the walk stops with `WalkLoop`. The walk
+/// `snmpwalk host .1` for the whole SNMP tree. Uses GETBULK by default. After
+/// `tooBig`, the rest of the walk uses a smaller max-repetitions. Each retry
+/// after a timeout also asks for less, and two such steps in a row keep the
+/// smaller size. A step the agent rejects uses GETNEXT, and two rejections in a
+/// row keep the rest of the walk on GETNEXT. Every returned OID must be strictly
+/// greater than the previous one; otherwise the walk stops with `WalkLoop`. The walk
 /// ends when an OID leaves the subtree, on `EndOfMibView`, or when a response
 /// is empty.
 pub fn walk(mut c: Client, root: snmp.oid.Oid) -> Walk needs { snmp.transport.Transport } fails { snmp.errors.Error } {
@@ -234,14 +255,21 @@ pub fn walk(mut c: Client, root: snmp.oid.Oid) -> Walk needs { snmp.transport.Tr
     let cursor = root.clone()
     let prev: Option<snmp.oid.Oid> = .None
     let bulk = c.options.use_bulk
-    let max_rep = if c.options.max_rep == 0 { 1 } else { c.options.max_rep }
+    let sizer = snmp.bulk.Sizer.new(c.options.max_rep)
+    let rejected: u64 = 0
     loop {
         if out.len() >= c.options.max_results {
             fail snmp.errors.Error.TooManyResults(c.options.max_results)
         }
-        let batch = if bulk {
-            fetch_bulk(mut c, cursor, max_rep)?
+        let bulk_batch: Option<Vec<snmp.pdu.Varbind>> = if bulk { fetch_bulk(mut c, cursor, mut sizer)? } else { .None }
+        let batch = if bulk_batch is .Some(vbs) {
+            rejected = 0
+            vbs
         } else {
+            rejected += 1
+            if rejected >= MAX_BULK_REJECTIONS {
+                bulk = false
+            }
             let oids: Vec<snmp.oid.Oid> = []
             oids.push(cursor.clone())
             get_next(mut c, oids)?
@@ -278,32 +306,32 @@ pub fn walk(mut c: Client, root: snmp.oid.Oid) -> Walk needs { snmp.transport.Tr
     Walk { varbinds: out, requests: c.requests - started }
 }
 
-priv fn fetch_bulk(mut c: Client, cursor: snmp.oid.Oid, start_rep: u64) -> Vec<snmp.pdu.Varbind> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
-    let max_rep = start_rep
+// One GETBULK step from `cursor`. `.None` means the agent rejected GETBULK there.
+priv fn fetch_bulk(mut c: Client, cursor: snmp.oid.Oid, mut sizer: snmp.bulk.Sizer) -> Option<Vec<snmp.pdu.Varbind>> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     loop {
         let oids: Vec<snmp.oid.Oid> = []
         oids.push(cursor.clone())
-        let pdu = snmp.pdu.request(.GetBulk, take_id(mut c), oids, 0, max_rep.to_i64())
-        let resp = exchange_pdu(mut c, pdu)?
-        if resp.error_status == 1 {
-            if max_rep <= 1 {
-                let next_oids: Vec<snmp.oid.Oid> = []
-                next_oids.push(cursor.clone())
-                return get_next(mut c, next_oids)?
-            }
-            max_rep = max_rep / 2
-            if max_rep == 0 {
-                max_rep = 1
-            }
+        let asked = sizer.size
+        let used = asked
+        let resp = exchange_bulk(mut c, oids, mut used)?
+        if resp.error_status == 1 && used > 1 {
+            snmp.bulk.Sizer.too_big(mut sizer, used)
             continue
         }
         if resp.error_status != 0 {
-            let next_oids: Vec<snmp.oid.Oid> = []
-            next_oids.push(cursor.clone())
-            return get_next(mut c, next_oids)?
+            return .None
         }
-        break resp.varbinds
+        snmp.bulk.Sizer.answered(mut sizer, asked, used)
+        break .Some(resp.varbinds)
     }
+}
+
+// GETBULK that halves its repetitions on every retransmission. `reps` returns the last count sent.
+priv fn exchange_bulk(mut c: Client, oids: Vec<snmp.oid.Oid>, mut reps: u64) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let pdu = snmp.pdu.request(.GetBulk, take_id(mut c), oids, 0, reps.to_i64())
+    let resp = exchange_pdu(mut c, mut pdu, true)?
+    reps = pdu.error_index.to_u64()
+    resp
 }
 
 priv fn take_id(mut c: Client) -> i64 {
@@ -331,30 +359,77 @@ priv fn finish_response(move resp: snmp.pdu.Pdu) -> Vec<snmp.pdu.Varbind> fails 
     resp.varbinds
 }
 
-priv fn exchange_pdu(mut c: Client, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+// Sends `req` until it is answered. With `shrink`, each retransmission halves a GETBULK's
+// max-repetitions in place, so the caller can see what was last asked for.
+priv fn exchange_pdu(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     if c.version == 3 {
-        return exchange_v3(mut c, req)?
+        return exchange_v3(mut c, mut req, shrink)?
     }
-    exchange_v2c(mut c, req)?
+    exchange_v2c(mut c, mut req, shrink)?
 }
 
-priv fn exchange_v2c(mut c: Client, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
-    let msg = snmp.v2c.request(c.community, req.clone())
-    let bytes = snmp.v2c.encode(msg)?
-    let timeout_ns = c.options.timeout_ms * 1000000
+priv fn shrink_bulk(mut req: snmp.pdu.Pdu) {
+    if req.kind is .GetBulk && req.error_index > 1 {
+        req.error_index = req.error_index / 2
+    }
+}
+
+/// How long attempt `attempt` (from 0) waits for a reply, in milliseconds.
+pub fn Options.attempt_timeout_ms(o: Options, attempt: u64) -> u64 {
+    let cap = std.num.max(o.max_timeout_ms, o.timeout_ms)
+    let ms = o.timeout_ms
+    if o.backoff <= 1 {
+        return ms
+    }
+    for _i in 0..attempt {
+        if ms > cap / o.backoff {
+            return cap
+        }
+        ms *= o.backoff
+    }
+    ms
+}
+
+// Sends one attempt after any pacing delay and returns its reply deadline.
+priv fn send_attempt(mut c: Client, bytes: [u8], attempt: u64) -> u64 needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let delay_ns = c.options.delay_ms * 1000000
+    if delay_ns > 0 && c.last_io_ns > 0 {
+        let quiet = std.perf.now_ns() - c.last_io_ns
+        if quiet < delay_ns {
+            snmp.transport.Transport.pause(delay_ns - quiet)
+        }
+    }
+    c.requests += 1
+    snmp.transport.Transport.send(c.target, bytes)?
+    c.last_io_ns = std.perf.now_ns()
+    c.last_io_ns + Options.attempt_timeout_ms(c.options, attempt) * 1000000
+}
+
+// Next datagram before `deadline`, or `.None` once it passes.
+priv fn receive_before(mut c: Client, deadline: u64) -> Option<Vec<u8>> needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+    let now = std.perf.now_ns()
+    if now >= deadline {
+        return .None
+    }
+    let reply = snmp.transport.Transport.receive(c.target, deadline - now)?
+    if reply is .Some(_) {
+        c.last_io_ns = std.perf.now_ns()
+    }
+    reply
+}
+
+priv fn exchange_v2c(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     let attempts = c.options.retries + 1
     let last_mismatch = false
     let expected = req.request_id
-    for _i in 0..attempts {
-        c.requests += 1
-        snmp.transport.Transport.send(c.target, bytes)?
-        let deadline = std.perf.now_ns() + timeout_ns
+    for i in 0..attempts {
+        if shrink && i > 0 {
+            shrink_bulk(mut req)
+        }
+        let bytes = snmp.v2c.encode(snmp.v2c.request(c.community, req.clone()))?
+        let deadline = send_attempt(mut c, bytes, i)?
         loop {
-            let now = std.perf.now_ns()
-            if now >= deadline {
-                break
-            }
-            let reply = snmp.transport.Transport.receive(c.target, deadline - now)?
+            let reply = receive_before(mut c, deadline)?
             if reply is .None {
                 break
             }
@@ -392,17 +467,15 @@ priv fn exchange_v2c(mut c: Client, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu needs { s
     fail snmp.errors.Error.Timeout { attempts: attempts, target: std.sys.SocketAddr.text(c.target) }
 }
 
-priv fn exchange_v3(mut c: Client, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+priv fn exchange_v3(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     discover(mut c)?
-    let timeout_ns = c.options.timeout_ms * 1000000
     let attempts = c.options.retries + 1
     let last_mismatch = false
     let expected = req.request_id
     let resyncs: u64 = 0
     loop {
         let msg_id = take_msg_id(mut c)
-        let bytes = encode_request(mut c, msg_id, req.clone())?
-        let outcome = send_v3(mut c, bytes, timeout_ns, attempts, expected, msg_id)?
+        let outcome = send_v3(mut c, mut req, shrink, attempts, msg_id)?
         if outcome.kind is .ResponsePdu {
             return outcome.pdu
         }
@@ -445,7 +518,6 @@ priv fn discover(mut c: Client) -> () needs { snmp.transport.Transport } fails {
     if c.engine_id.len() > 0 {
         return
     }
-    let timeout_ns = c.options.timeout_ms * 1000000
     let attempts = c.options.retries + 1
     let req_id = take_id(mut c)
     let msg_id = take_msg_id(mut c)
@@ -468,16 +540,10 @@ priv fn discover(mut c: Client) -> () needs { snmp.transport.Transport } fails {
         salt: [],
     }
     let bytes = snmp.v3.encode(out)?
-    for _i in 0..attempts {
-        c.requests += 1
-        snmp.transport.Transport.send(c.target, bytes)?
-        let deadline = std.perf.now_ns() + timeout_ns
+    for i in 0..attempts {
+        let deadline = send_attempt(mut c, bytes, i)?
         loop {
-            let now = std.perf.now_ns()
-            if now >= deadline {
-                break
-            }
-            let reply = snmp.transport.Transport.receive(c.target, deadline - now)?
+            let reply = receive_before(mut c, deadline)?
             if reply is .None {
                 break
             }
@@ -542,18 +608,17 @@ priv fn encode_request(mut c: Client, msg_id: i64, move pdu: snmp.pdu.Pdu) -> Ve
     snmp.v3.encode(out)?
 }
 
-priv fn send_v3(mut c: Client, bytes: Vec<u8>, timeout_ns: u64, attempts: u64, expected_id: i64, expected_msg: i64) -> Outcome needs { snmp.transport.Transport } fails { snmp.errors.Error } {
+priv fn send_v3(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool, attempts: u64, expected_msg: i64) -> Outcome needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     let last_mismatch = false
-    for _i in 0..attempts {
-        c.requests += 1
-        snmp.transport.Transport.send(c.target, bytes)?
-        let deadline = std.perf.now_ns() + timeout_ns
+    let expected_id = req.request_id
+    for i in 0..attempts {
+        if shrink && i > 0 {
+            shrink_bulk(mut req)
+        }
+        let bytes = encode_request(mut c, expected_msg, req.clone())?
+        let deadline = send_attempt(mut c, bytes, i)?
         loop {
-            let now = std.perf.now_ns()
-            if now >= deadline {
-                break
-            }
-            let reply = snmp.transport.Transport.receive(c.target, deadline - now)?
+            let reply = receive_before(mut c, deadline)?
             if reply is .None {
                 break
             }

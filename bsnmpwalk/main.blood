@@ -10,12 +10,20 @@ pub struct Args {
     version: str,
     @cli.Command(short: "p", long: "port", default: "161", help: "UDP port")
     port: u16,
-    @cli.Command(short: "t", long: "timeout", default: "2000", help: "Per-request timeout in milliseconds")
+    @cli.Command(short: "t", long: "timeout", default: "2000", help: "Wait for the first reply, in milliseconds")
     timeout_ms: u64,
     @cli.Command(short: "r", long: "retries", default: "2", help: "Retransmissions after a timeout")
     retries: u64,
+    @cli.Command(long: "backoff", default: "2", help: "Multiply the wait by this after each timeout (1 keeps it fixed)")
+    backoff: u64,
+    @cli.Command(long: "max-timeout", default: "10000", help: "Longest wait backoff may reach, in milliseconds")
+    max_timeout_ms: u64,
+    @cli.Command(long: "delay-ms", default: "0", help: "Pause between requests, in milliseconds")
+    delay_ms: u64,
     @cli.Command(long: "max-rep", default: "25", help: "GETBULK max-repetitions")
     max_rep: u64,
+    @cli.Command(long: "max-results", default: "10000", help: "Stop a walk with an error at this many objects")
+    max_results: u64,
     @cli.Command(long: "bulk", help: "Use GETBULK walking (default)")
     bulk: bool,
     @cli.Command(long: "no-bulk", help: "Force GETNEXT walking")
@@ -81,7 +89,10 @@ pub fn run(args: Args) -> u8 needs { std.sys.Host } fails { snmp.errors.Error } 
         retries: args.retries,
         use_bulk: use_bulk,
         max_rep: args.max_rep,
-        max_results: 10000,
+        max_results: args.max_results,
+        backoff: args.backoff,
+        max_timeout_ms: args.max_timeout_ms,
+        delay_ms: args.delay_ms,
     }
     let started = std.sys.Clock.now()
     let outcome = provide { snmp.transport.Transport.Live() } {
@@ -358,8 +369,9 @@ pub fn error_text(err: snmp.errors.Error) -> str {
             s
         },
         .TooManyResults { max } => {
-            let s = "bsnmpwalk: walk exceeded max results "
+            let s = "bsnmpwalk: walk reached the limit of "
             s.push_u64(max)
+            s.push(" objects (raise it with --max-results)")
             s
         },
         .BadOid { text } => {

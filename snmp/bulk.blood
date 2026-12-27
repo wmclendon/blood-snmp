@@ -1,0 +1,39 @@
+namespace snmp.bulk
+
+// Adaptive GETBULK sizing shared by `snmp.client.walk` and `snmp.tables.walk_columns`.
+
+/// Values to ask for per GETBULK during one walk. The size only ever shrinks.
+///
+/// `tooBig` shrinks it at once. A timeout may be ordinary packet loss, so it shrinks the size
+/// only when two requests in a row needed a smaller retransmission to get an answer.
+@derive(Copy)
+pub struct Sizer {
+    pub size: u64,
+    pub lost_last: bool,
+}
+
+/// Starts at `max_rep` values per request, or 1 when `max_rep` is 0.
+pub fn Sizer.new(max_rep: u64) -> Sizer {
+    Sizer { size: at_least_one(max_rep), lost_last: false }
+}
+
+/// Records a `tooBig` answer to a request for `asked` values.
+pub fn Sizer.too_big(mut s: Sizer, asked: u64) {
+    s.size = at_least_one(asked / 2)
+    s.lost_last = false
+}
+
+/// Records a good reply. `used` is below `asked` when timeouts shrank the request.
+pub fn Sizer.answered(mut s: Sizer, asked: u64, used: u64) {
+    let lost = used < asked
+    if lost && s.lost_last {
+        s.size = at_least_one(used)
+        s.lost_last = false
+        return
+    }
+    s.lost_last = lost
+}
+
+priv fn at_least_one(n: u64) -> u64 {
+    if n == 0 { 1 } else { n }
+}

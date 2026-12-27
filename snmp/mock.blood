@@ -87,6 +87,10 @@ priv fn reply_salt(n: u64) -> Vec<u8> {
 
 priv fn handle(mut agent: snmp.transport.Agent, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu fails { snmp.errors.Error } {
     let req_id = if agent.wrong_id { req.request_id + 1 } else { req.request_id }
+    if req.kind is .GetBulk && agent.reject_bulk_left > 0 {
+        agent.reject_bulk_left -= 1
+        return error_pdu(req_id, 5, 1, req.varbinds.clone())
+    }
     if req.kind is .GetBulk && agent.reject_bulk {
         return error_pdu(req_id, 5, 1, req.varbinds.clone())
     }

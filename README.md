@@ -88,10 +88,23 @@ Walk policy:
 
 - `snmp.oid.parse(".1")` and `bsnmpwalk host .1` walk the whole SNMP tree, matching `snmpwalk host .1`.
 - Default walk uses `GETBULK` (`max_rep` 25).
-- On `tooBig`, the client retries with a smaller repetition count, then falls back to `GETNEXT`.
-- If the agent errors on `GETBULK`, the walk falls back to `GETNEXT`.
+- On `tooBig`, the walk halves its repetition count and keeps the smaller one.
+- After a timeout, each `GETBULK` retry asks for half as much. Two such steps in a row keep the smaller size for the rest of the walk, so one lost packet does not.
+- If the agent errors on `GETBULK`, that step uses `GETNEXT`. Two errors in a row keep the rest of the walk on `GETNEXT`.
+- A walk that reaches `max_results` (10000) fails with `TooManyResults` and returns nothing. The limit bounds memory in the caller; it does not protect the device.
 - The walk stops when an OID leaves the subtree, on `EndOfMibView`, or on an empty response.
 - Every returned OID must be strictly greater than the previous one. A non-monotonic agent fails with `WalkLoop`.
+
+Polling load:
+
+- Each client sends one request at a time. Clients do not coordinate, so use one per device.
+- `Options.delay_ms` (default 0) is the minimum quiet time before each request.
+- After a timeout, the wait grows by `Options.backoff` (default 2) up to `Options.max_timeout_ms` (default 10000). With the defaults a request waits 2, 4, then 8 seconds, so an unreachable device takes 14 seconds to fail. `backoff: 1` keeps every wait at `timeout_ms`.
+
+```blood
+let cfg = snmp.client.Config.v2c(target, "public")
+cfg.options = snmp.client.Options { max_results: 500000, delay_ms: 20 }
+```
 
 Table walking:
 
@@ -165,6 +178,10 @@ Package {
 }
 ```
 
+## Agent skill
+
+`skills/blood-snmp/SKILL.md` teaches coding agents to use this library. To use it in another repository, copy `skills/blood-snmp` to `.claude/skills/blood-snmp` there, from the same tag as the `snmp` dependency.
+
 ## `bsnmpwalk`
 
 ```sh
@@ -173,6 +190,7 @@ bsnmpwalk -c public -p 161 --no-bulk 127.0.0.1 1.3.6.1.2.1
 bsnmpwalk -c public 127.0.0.1 .1
 bsnmpwalk --get 127.0.0.1 1.3.6.1.2.1.1.5.0
 bsnmpwalk --json 127.0.0.1
+bsnmpwalk --max-results 500000 --delay-ms 20 127.0.0.1 1.3.6.1.2.1.17.4.3
 bsnmpwalk -c public ::1
 bsnmpwalk -c public '[fe80::1%3]'
 
@@ -190,9 +208,13 @@ Passphrases can also come from `SNMP_AUTH_PASS` and `SNMP_PRIV_PASS` when `-A` /
 | `-c`, `--community` | `public` | SNMPv2c community |
 | `-v`, `--snmp-version` | `2c` | SNMP version (`2c` or `3`) |
 | `-p`, `--port` | `161` | UDP port |
-| `-t`, `--timeout` | `2000` | Per-request timeout in milliseconds |
+| `-t`, `--timeout` | `2000` | Wait for the first reply, in milliseconds |
 | `-r`, `--retries` | `2` | Retransmissions after a timeout |
+| `--backoff` | `2` | Multiply the wait by this after each timeout (`1` keeps it fixed) |
+| `--max-timeout` | `10000` | Longest wait backoff may reach, in milliseconds |
+| `--delay-ms` | `0` | Pause between requests, in milliseconds |
 | `--max-rep` | `25` | `GETBULK` max-repetitions |
+| `--max-results` | `10000` | Stop a walk with an error, printing no objects, at this many objects |
 | `--bulk` | on | Use `GETBULK` walking |
 | `--no-bulk` | off | Force `GETNEXT` walking |
 | `--get` | off | Single `GET` of the given OID |
@@ -225,6 +247,7 @@ workspace.blood
 snmp/          reusable library
 bsnmpwalk/     demo CLI
 examples/      library snippets
+skills/        agent skill for using the library
 ```
 
 Blood packages keep sources at the package root (`blood new --lib`), not under `src/`.
