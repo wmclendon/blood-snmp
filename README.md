@@ -10,7 +10,7 @@ Pinned toolchain: **Blood v0.0.23**. Blood is pre-alpha; APIs can change before 
 
 **Crypto disclaimer:** Blood's `std.crypto` is early pre-alpha and unaudited. SNMPv3 authentication and privacy in this library are not for production security use until that changes. AES-128-CFB uses a pure-Blood AES-128 block encrypt because Blood 0.0.23 does not export a public raw AES block or CFB mode.
 
-This is the `v0.1.0-alpha.3` release. The Git tag is `v0.1.0-alpha.3`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.3`.
+This is the `v0.1.0-alpha.4` release. The Git tag is `v0.1.0-alpha.4`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.4`.
 
 ## Install Blood
 
@@ -99,19 +99,20 @@ SNMPv3 USM:
 - `usmStatsUnknownEngineIDs` Reports supply `engineID`, boots, and time.
 - `usmStatsNotInTimeWindows` Reports resynchronize boots/time and retry.
 - Security levels: `noAuthNoPriv`, `authNoPriv`, `authPriv`.
+- Responses must meet the configured security level; lower-security messages are accepted only as Reports.
 - Authentication: HMAC-MD5-96, HMAC-SHA-1-96, HMAC-SHA-256-192.
 - Privacy: AES-128-CFB (RFC 3826).
 
 ## Depend on `snmp`
 
-Add the library from Git tag `v0.1.0-alpha.3`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
+Add the library from Git tag `v0.1.0-alpha.4`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
 
 ```blood
 Package {
     name: "my-app"
     version: "0.1.0"
     deps: [
-        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.3", path: "snmp" }, caps: [.Net, .Clock] }
+        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.4", path: "snmp" }, caps: [.Net, .Clock] }
     ]
 }
 ```

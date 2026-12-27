@@ -2,9 +2,18 @@ namespace snmp.transport
 
 // Datagram transport service. Live UDP and an in-memory fake both implement it.
 
-/// One request datagram in, one response datagram out. `.None` means the wait timed out.
+/// Datagram transport: send one request, then receive response datagrams.
+/// `.None` from `receive` or `exchange` means the wait timed out.
 pub service Transport {
-    fn exchange(target: std.sys.SocketAddr, request: [u8], timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error };
+    /// Sends one request datagram to `target`. Read replies with `receive`.
+    fn send(target: std.sys.SocketAddr, request: [u8]) -> () fails { snmp.errors.Error };
+    /// Waits up to `timeout_ns` for one response datagram from `target`. `.None` on timeout.
+    fn receive(target: std.sys.SocketAddr, timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error };
+    /// One request datagram in, one response datagram out. `.None` means the wait timed out.
+    fn exchange(target: std.sys.SocketAddr, request: [u8], timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error } {
+        Transport.send(target, request)?
+        Transport.receive(target, timeout_ns)?
+    }
 }
 
 /// In-memory SNMP agent used by deterministic client tests.
@@ -22,6 +31,13 @@ pub struct Agent {
     pub v3_boots: i64,
     pub v3_time: i64,
     pub v3_not_in_time_once: bool,
+    pub v3_auth_proto: snmp.usm.AuthProto,
+    pub v3_auth_key: Vec<u8>,
+    pub v3_priv_proto: snmp.usm.PrivProto,
+    pub v3_priv_key: Vec<u8>,
+    pub v3_reply_level: Option<snmp.usm.Level>,
+    pub duplicate_reply_once: bool,
+    pub pending: std.VecDeque<Vec<u8>>,
 }
 
 priv fn release_agent(move state: Shared<Mutex<Agent>>) {
@@ -44,30 +60,50 @@ pub fn Agent.from_mib(move mib: Vec<snmp.pdu.Varbind>) -> Agent {
         v3_boots: 1,
         v3_time: 100,
         v3_not_in_time_once: false,
+        v3_auth_proto: .None,
+        v3_auth_key: [],
+        v3_priv_proto: .None,
+        v3_priv_key: [],
+        v3_reply_level: .None,
+        duplicate_reply_once: false,
+        pending: std.VecDeque.new<Vec<u8>>(),
     }
 }
 
 /// Fake transport that answers from a shared in-memory agent.
 pub layer Transport.Memory(move state: Shared<Mutex<Agent>>): Transport {
     defer release_agent(move state)
-    fn exchange(target: std.sys.SocketAddr, request: [u8], timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error } {
+    fn send(target: std.sys.SocketAddr, request: [u8]) -> () fails { snmp.errors.Error } {
         let _ = target
-        let _ = timeout_ns
         Shared.with_mutex(state) { mut agent =>
             agent.requests += 1
             if agent.never_reply {
-                return Option<Vec<u8>>.None
+                return ()
             }
             if agent.drop_left > 0 {
                 agent.drop_left -= 1
-                return Option<Vec<u8>>.None
+                return ()
             }
             if agent.malformed {
-                let junk: Vec<u8> = [48, 5, 2]
-                return .Some(junk)
+                agent.pending.push_back([48, 5, 2])
+                return ()
             }
             let reply = snmp.mock.answer(mut agent, request)?
-            .Some(reply)
+            if agent.duplicate_reply_once {
+                agent.duplicate_reply_once = false
+                let dup = reply.clone()
+                agent.pending.push_back(move reply)
+                agent.pending.push_back(move dup)
+            } else {
+                agent.pending.push_back(move reply)
+            }
+        }
+    }
+    fn receive(target: std.sys.SocketAddr, timeout_ns: u64) -> Option<Vec<u8>> fails { snmp.errors.Error } {
+        let _ = target
+        let _ = timeout_ns
+        Shared.with_mutex(state) { mut agent =>
+            std.VecDeque.pop_front(mut agent.pending)
         }
     }
 }

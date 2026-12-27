@@ -64,6 +64,43 @@ test "live UDP IPv6 GET and walk against an in-process mock responder" {
     }
 }
 
+test "live UDP IPv4 delayed agent GET and multi-page walk succeed with retries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = delayed_roundtrip(false)?
+        assert got.0 == 1
+        assert got.1 == 7
+    }
+}
+
+test "live UDP IPv6 delayed agent GET and multi-page walk succeed with retries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = delayed_roundtrip(true)?
+        assert got.0 == 1
+        assert got.1 == 7
+    }
+}
+
+test "live UDP send failure reports a non-empty network detail" {
+    provide { std.sys.Host } {
+        let outcome = provide { snmp.transport.Transport.Live() } {
+            let target = snmp.udp.resolve("255.255.255.255", 161)?
+            let opts = Options { timeout_ms: 20, retries: 0, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = Client.new(target, "public", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            try get(mut c, oids)
+        }
+        if outcome is .Err(err) {
+            assert err is .Network { .. }
+            if err is .Network { detail } {
+                assert detail.len() > 0
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
 test "live UDP retry succeeds after the mock drops the first request" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let bound = snmp.udp.bind_loopback()?
@@ -155,6 +192,35 @@ test "live UDP walk GETNEXT and GETBULK against the mock responder" {
         assert counts.3 == 3
         assert counts.4 == 7
     }
+}
+
+priv fn delayed_roundtrip(v6: bool) -> (u64, u64) needs { std.sys.Host, std.tasks.Tasks } fails { snmp.errors.Error } {
+    let bound = if v6 { snmp.udp.bind_loopback_v6()? } else { snmp.udp.bind_loopback()? }
+    let raw = bound.0
+    let port = bound.1
+    scope {
+        let task = fork { serve_delayed(raw) }
+        let result = try {
+            provide { snmp.transport.Transport.Live() } {
+                let opts = Options { timeout_ms: 100, retries: 2, use_bulk: true, max_rep: 2, max_results: 100 }
+                let target = if v6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+                let c = Client.new(target, "public", opts)
+                let oid = snmp.oid.parse("1.3.6.1.2.1.1.5.0")?
+                let oids: Vec<snmp.oid.Oid> = []
+                oids.push(oid)
+                let vbs = get(mut c, oids)?
+                let root = snmp.oid.parse("1.3.6.1.2.1.1")?
+                let walked = walk(mut c, root)?
+                (vbs.len(), walked.varbinds.len())
+            }
+        }
+        let _ = std.tasks.Task.join_ok(move task)
+        result?
+    }
+}
+
+priv fn serve_delayed(raw: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    snmp.mock.serve_udp_delayed(raw, snmp.mock.system_mib(), 32, 150_000_000, 2_000_000_000)
 }
 
 priv fn serve_drop_first(raw: i32) needs { std.sys.Net, std.sys.Poll } {

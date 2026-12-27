@@ -22,3 +22,12 @@ test "resolve parses IPv4 and IPv6 literals without DNS" {
         assert parse_literal("[::1]", 161) is .Some(_)
     }
 }
+
+test "io_error reports the failure kind when the path is empty" {
+    let err = io_error(std.sys.io_of(std.os.EACCES, ""))
+    assert err is .Network { .. }
+    if err is .Network { detail } {
+        assert detail.len() > 0
+        assert detail.contains("Permission denied")
+    }
+}

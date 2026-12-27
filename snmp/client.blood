@@ -347,36 +347,44 @@ priv fn exchange_v2c(mut c: Client, req: snmp.pdu.Pdu) -> snmp.pdu.Pdu needs { s
     let expected = req.request_id
     for _i in 0..attempts {
         c.requests += 1
-        let reply = snmp.transport.Transport.exchange(c.target, bytes, timeout_ns)?
-        if reply is .None {
-            continue
+        snmp.transport.Transport.send(c.target, bytes)?
+        let deadline = std.perf.now_ns() + timeout_ns
+        loop {
+            let now = std.perf.now_ns()
+            if now >= deadline {
+                break
+            }
+            let reply = snmp.transport.Transport.receive(c.target, deadline - now)?
+            if reply is .None {
+                break
+            }
+            let packet = reply.unwrap_or([])
+            let decoded: Option<snmp.v2c.Message> = try {
+                Option.Some(snmp.v2c.decode(packet)?)
+            } catch {
+                err => {
+                    if err is .UnsupportedVersion(_) {
+                        fail err
+                    }
+                    Option.None
+                },
+            }
+            if decoded is .None {
+                continue
+            }
+            let msg_in = decoded.unwrap_or(snmp.v2c.Message { version: 0, community: [], pdu: snmp.pdu.request(.Get, 0, [], 0, 0) })
+            if !snmp.v2c.community_matches(c.community, msg_in.community) {
+                fail snmp.errors.Error.Community
+            }
+            if !(msg_in.pdu.kind is .Response) {
+                fail snmp.errors.Error.NotResponse
+            }
+            if msg_in.pdu.request_id != expected {
+                last_mismatch = true
+                continue
+            }
+            return msg_in.pdu
         }
-        let packet = reply.unwrap_or([])
-        let decoded: Option<snmp.v2c.Message> = try {
-            Option.Some(snmp.v2c.decode(packet)?)
-        } catch {
-            err => {
-                if err is .UnsupportedVersion(_) {
-                    fail err
-                }
-                Option.None
-            },
-        }
-        if decoded is .None {
-            continue
-        }
-        let msg_in = decoded.unwrap_or(snmp.v2c.Message { version: 0, community: [], pdu: snmp.pdu.request(.Get, 0, [], 0, 0) })
-        if !snmp.v2c.community_matches(c.community, msg_in.community) {
-            fail snmp.errors.Error.Community
-        }
-        if !(msg_in.pdu.kind is .Response) {
-            fail snmp.errors.Error.NotResponse
-        }
-        if msg_in.pdu.request_id != expected {
-            last_mismatch = true
-            continue
-        }
-        return msg_in.pdu
     }
     if last_mismatch {
         fail snmp.errors.Error.RequestId { expected: expected, got: expected + 1 }
@@ -462,21 +470,32 @@ priv fn discover(mut c: Client) -> () needs { snmp.transport.Transport } fails {
     let bytes = snmp.v3.encode(out)?
     for _i in 0..attempts {
         c.requests += 1
-        let reply = snmp.transport.Transport.exchange(c.target, bytes, timeout_ns)?
-        if reply is .None {
-            continue
+        snmp.transport.Transport.send(c.target, bytes)?
+        let deadline = std.perf.now_ns() + timeout_ns
+        loop {
+            let now = std.perf.now_ns()
+            if now >= deadline {
+                break
+            }
+            let reply = snmp.transport.Transport.receive(c.target, deadline - now)?
+            if reply is .None {
+                break
+            }
+            let packet = reply.unwrap_or([])
+            let decoded = try snmp.v3.decode_unverified(packet)
+            if decoded is .Err(_) {
+                continue
+            }
+            let msg = decoded.unwrap_or(empty_message())
+            if msg.header.msg_id != msg_id {
+                continue
+            }
+            if msg.usm.engine_id.len() == 0 {
+                continue
+            }
+            apply_engine(mut c, msg.usm.engine_id, msg.usm.boots, msg.usm.time)?
+            return
         }
-        let packet = reply.unwrap_or([])
-        let decoded = try snmp.v3.decode_unverified(packet)
-        if decoded is .Err(_) {
-            continue
-        }
-        let msg = decoded.unwrap_or(empty_message())
-        if msg.usm.engine_id.len() == 0 {
-            continue
-        }
-        apply_engine(mut c, msg.usm.engine_id, msg.usm.boots, msg.usm.time)?
-        return
     }
     fail snmp.errors.Error.Timeout { attempts: attempts, target: std.sys.SocketAddr.text(c.target) }
 }
@@ -527,57 +546,65 @@ priv fn send_v3(mut c: Client, bytes: Vec<u8>, timeout_ns: u64, attempts: u64, e
     let last_mismatch = false
     for _i in 0..attempts {
         c.requests += 1
-        let reply = snmp.transport.Transport.exchange(c.target, bytes, timeout_ns)?
-        if reply is .None {
-            continue
-        }
-        let packet = reply.unwrap_or([])
-        let decoded = try decode_incoming(c, packet)
-        if decoded is .Err(err) {
-            if err is .Auth(_) | .Priv(_) {
-                fail err.clone()
+        snmp.transport.Transport.send(c.target, bytes)?
+        let deadline = std.perf.now_ns() + timeout_ns
+        loop {
+            let now = std.perf.now_ns()
+            if now >= deadline {
+                break
             }
-            continue
-        }
-        let msg = decoded.unwrap_or(empty_message())
-        if msg.header.msg_id != expected_msg {
-            last_mismatch = true
-            continue
-        }
-        if msg.usm.engine_id.len() > 0 {
-            c.engine_boots = msg.usm.boots
-            c.engine_time = msg.usm.time
-        }
-        if msg.scoped.pdu.kind is .Report {
-            let kind = snmp.v3.report_kind(msg.scoped.pdu)
-            if kind is .UnknownEngine | .NotInTime {
-                if msg.usm.engine_id.len() > 0 {
-                    apply_engine(mut c, msg.usm.engine_id, msg.usm.boots, msg.usm.time)?
+            let reply = snmp.transport.Transport.receive(c.target, deadline - now)?
+            if reply is .None {
+                break
+            }
+            let packet = reply.unwrap_or([])
+            let decoded = try decode_incoming(c, packet)
+            if decoded is .Err(err) {
+                if err is .Auth(_) | .Priv(_) {
+                    fail err.clone()
                 }
-                return Outcome { kind: .Resync, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
+                continue
             }
-            if kind is .WrongDigest {
-                fail snmp.errors.auth("USM authentication failed (wrong digest)")
+            let msg = decoded.unwrap_or(empty_message())
+            if msg.header.msg_id != expected_msg {
+                last_mismatch = true
+                continue
             }
-            if kind is .UnknownUser {
-                fail snmp.errors.auth("USM unknown user name")
+            if msg.usm.engine_id.len() > 0 {
+                c.engine_boots = msg.usm.boots
+                c.engine_time = msg.usm.time
             }
-            if kind is .UnsupportedSec {
-                fail snmp.errors.auth("USM unsupported security level")
+            if msg.scoped.pdu.kind is .Report {
+                let kind = snmp.v3.report_kind(msg.scoped.pdu)
+                if kind is .UnknownEngine | .NotInTime {
+                    if msg.usm.engine_id.len() > 0 {
+                        apply_engine(mut c, msg.usm.engine_id, msg.usm.boots, msg.usm.time)?
+                    }
+                    return Outcome { kind: .Resync, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
+                }
+                if kind is .WrongDigest {
+                    fail snmp.errors.auth("USM authentication failed (wrong digest)")
+                }
+                if kind is .UnknownUser {
+                    fail snmp.errors.auth("USM unknown user name")
+                }
+                if kind is .UnsupportedSec {
+                    fail snmp.errors.auth("USM unsupported security level")
+                }
+                if kind is .DecryptError {
+                    fail snmp.errors.priv_fail("USM decryption error")
+                }
+                fail snmp.errors.auth("unexpected SNMPv3 Report PDU")
             }
-            if kind is .DecryptError {
-                fail snmp.errors.priv_fail("USM decryption error")
+            if !(msg.scoped.pdu.kind is .Response) {
+                fail snmp.errors.Error.NotResponse
             }
-            fail snmp.errors.auth("unexpected SNMPv3 Report PDU")
+            if msg.scoped.pdu.request_id != expected_id {
+                last_mismatch = true
+                continue
+            }
+            return Outcome { kind: .ResponsePdu, pdu: msg.scoped.pdu }
         }
-        if !(msg.scoped.pdu.kind is .Response) {
-            fail snmp.errors.Error.NotResponse
-        }
-        if msg.scoped.pdu.request_id != expected_id {
-            last_mismatch = true
-            continue
-        }
-        return Outcome { kind: .ResponsePdu, pdu: msg.scoped.pdu }
     }
     if last_mismatch {
         return Outcome { kind: .Mismatch, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
@@ -585,19 +612,36 @@ priv fn send_v3(mut c: Client, bytes: Vec<u8>, timeout_ns: u64, attempts: u64, e
     Outcome { kind: .Timeout, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
 }
 
+priv fn level_satisfied(level: snmp.usm.Level, flags: u8) -> bool {
+    if snmp.usm.Level.needs_auth(level) && (flags & snmp.v3.FLAG_AUTH) == 0 {
+        return false
+    }
+    if snmp.usm.Level.needs_priv(level) && (flags & snmp.v3.FLAG_PRIV) == 0 {
+        return false
+    }
+    true
+}
+
 priv fn decode_incoming(c: Client, packet: [u8]) -> snmp.v3.Message fails { snmp.errors.Error } {
     let auth_on = snmp.usm.Level.needs_auth(c.level)
     let priv_on = snmp.usm.Level.needs_priv(c.level)
-    // Reports such as unknownEngineIDs may arrive without auth even for auth users.
+    // Reports such as unknownEngineIDs may arrive at a lower security level than the request.
     let peek = try snmp.v3.decode_unverified(packet)
     if peek is .Ok(raw) {
         if (raw.header.flags & snmp.v3.FLAG_AUTH) == 0 && (raw.header.flags & snmp.v3.FLAG_PRIV) == 0 {
+            if !level_satisfied(c.level, raw.header.flags) && !(raw.scoped.pdu.kind is .Report) {
+                fail snmp.errors.decode("unauthenticated SNMPv3 message is not a Report")
+            }
             return raw
         }
     }
     let auth_key = if auth_on { c.auth_key.clone() } else { [] }
     let priv_key = if priv_on { c.priv_key.clone() } else { [] }
-    snmp.v3.decode(packet, c.auth_proto, auth_key, priv_key)?
+    let msg = snmp.v3.decode(packet, c.auth_proto, auth_key, priv_key)?
+    if !level_satisfied(c.level, msg.header.flags) && !(msg.scoped.pdu.kind is .Report) {
+        fail snmp.errors.decode("SNMPv3 message security level is lower than the client requested")
+    }
+    msg
 }
 
 priv fn next_salt(mut c: Client) -> Vec<u8> {

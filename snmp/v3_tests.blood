@@ -111,6 +111,150 @@ test "v3 client resynchronizes after a notInTimeWindow Report" {
     assert vbs[0].value is .OctetString(_)
 }
 
+test "v3 late answer during discovery is ignored without using an attempt" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.duplicate_reply_once = true
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = snmp.client.Options { timeout_ms: 20, retries: 0, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = snmp.client.Client.v3(target(), "v3noauth", .NoAuthNoPriv, .None, "", .None, "", "", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            let vbs = snmp.client.get(mut c, oids)?
+            (vbs, c.requests)
+        }
+    }
+    Shared.release_mutex(move agent)
+    let result = got?
+    assert result.0.len() == 1
+    assert snmp.value.format_value(snmp.mock.clone_value(result.0[0].value)) == "\"core-01\""
+    assert result.1 == 2
+}
+
+test "v3 authNoPriv client discovers engine and GETs through the mock agent" {
+    let agent = Shared.new_mutex(auth_agent()?)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = snmp.client.Options { timeout_ms: 20, retries: 0, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = snmp.client.Client.v3(target(), "v3authsha", .AuthNoPriv, .Sha1, "authpass1234", .None, "", "", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            let vbs = snmp.client.get(mut c, oids)?
+            (vbs, c.engine_id.len(), c.requests)
+        }
+    }
+    Shared.release_mutex(move agent)
+    let result = got?
+    assert result.0.len() == 1
+    assert snmp.value.format_value(snmp.mock.clone_value(result.0[0].value)) == "\"core-01\""
+    assert result.1 > 0
+    assert result.2 == 2
+}
+
+test "v3 authPriv client discovers engine and GETs through the mock agent" {
+    let agent = Shared.new_mutex(auth_priv_agent()?)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = snmp.client.Options { timeout_ms: 20, retries: 0, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = snmp.client.Client.v3(target(), "v3authprivsha", .AuthPriv, .Sha1, "authpass1234", .Aes128, "privpass1234", "", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            let vbs = snmp.client.get(mut c, oids)?
+            (vbs, c.engine_id.len(), c.requests)
+        }
+    }
+    Shared.release_mutex(move agent)
+    let result = got?
+    assert result.0.len() == 1
+    assert snmp.value.format_value(snmp.mock.clone_value(result.0[0].value)) == "\"core-01\""
+    assert result.1 > 0
+    assert result.2 == 2
+}
+
+test "v3 authNoPriv ignores an unauthenticated Response" {
+    let raw = auth_agent()?
+    raw.v3_reply_level = .Some(.NoAuthNoPriv)
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = snmp.client.Options { timeout_ms: 20, retries: 0, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = snmp.client.Client.v3(target(), "v3authsha", .AuthNoPriv, .Sha1, "authpass1234", .None, "", "", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            let outcome = try snmp.client.get(mut c, oids)
+            (outcome, c.requests)
+        }
+    }
+    Shared.release_mutex(move agent)
+    let result = got?
+    assert result.0 is .Err(_)
+    if result.0 is .Err(err) {
+        assert err is .Timeout { .. }
+    }
+    assert result.1 == 2
+}
+
+test "v3 authPriv ignores an unauthenticated Response" {
+    let raw = auth_priv_agent()?
+    raw.v3_reply_level = .Some(.NoAuthNoPriv)
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = snmp.client.Options { timeout_ms: 20, retries: 0, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = snmp.client.Client.v3(target(), "v3authprivsha", .AuthPriv, .Sha1, "authpass1234", .Aes128, "privpass1234", "", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            let outcome = try snmp.client.get(mut c, oids)
+            (outcome, c.requests)
+        }
+    }
+    Shared.release_mutex(move agent)
+    let result = got?
+    assert result.0 is .Err(_)
+    if result.0 is .Err(err) {
+        assert err is .Timeout { .. }
+    }
+    assert result.1 == 2
+}
+
+test "v3 authPriv ignores an authNoPriv Response" {
+    let raw = auth_priv_agent()?
+    raw.v3_reply_level = .Some(.AuthNoPriv)
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = snmp.client.Options { timeout_ms: 20, retries: 0, use_bulk: true, max_rep: 25, max_results: 100 }
+            let c = snmp.client.Client.v3(target(), "v3authprivsha", .AuthPriv, .Sha1, "authpass1234", .Aes128, "privpass1234", "", opts)
+            let oids: Vec<snmp.oid.Oid> = []
+            oids.push(snmp.oid.parse("1.3.6.1.2.1.1.5.0")?)
+            let outcome = try snmp.client.get(mut c, oids)
+            (outcome, c.requests)
+        }
+    }
+    Shared.release_mutex(move agent)
+    let result = got?
+    assert result.0 is .Err(_)
+    if result.0 is .Err(err) {
+        assert err is .Timeout { .. }
+    }
+    assert result.1 == 2
+}
+
+priv fn auth_agent() -> snmp.transport.Agent fails { snmp.errors.Error } {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.v3_auth_proto = .Sha1
+    raw.v3_auth_key = snmp.usm.localized_key(.Sha1, "authpass1234", raw.v3_engine_id)?
+    raw
+}
+
+priv fn auth_priv_agent() -> snmp.transport.Agent fails { snmp.errors.Error } {
+    let raw = auth_agent()?
+    raw.v3_priv_proto = .Aes128
+    raw.v3_priv_key = snmp.usm.localized_key(.Sha1, "privpass1234", raw.v3_engine_id)?
+    raw
+}
+
 priv fn target() -> std.sys.SocketAddr {
     std.sys.SocketAddr.localhost(161)
 }
