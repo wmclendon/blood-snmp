@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.0-alpha.10] - 2026-12-28
 
 - A request that runs out of attempts now always fails with `Error.Timeout`. Before, a late reply on the way turned it into `Error.RequestId` with a made-up `got`, so a walk that could be resumed looked like it had failed for good. The client no longer returns `Error.RequestId` (#17).
 - An SNMPv3 client keeps its keys when it resynchronizes with the device's clock, instead of deriving them again. This happened on every poll when a client was reused at intervals over 150 seconds (#18).
