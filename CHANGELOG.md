@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.0-alpha.8] - 2026-12-27
 
 - `snmp.value.format_ip` now formats 16-byte addresses as IPv6 text, such as `2001:db8::2`, instead of hex bytes (#12).
 
