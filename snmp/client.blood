@@ -78,6 +78,7 @@ pub struct Client {
     pub priv_key: Vec<u8>,
     /// SNMPv3 msgID of the next request. `0` picks a random one when it is sent.
     pub next_msg_id: i64,
+    /// SNMPv3 privacy salt of the next request. `0` picks a random one when it is sent.
     pub salt_counter: u64,
     pub last_io_ns: u64,
 }
@@ -109,7 +110,7 @@ pub fn Client.new(target: std.sys.SocketAddr, community: str, options: Options) 
         auth_key: [],
         priv_key: [],
         next_msg_id: 0,
-        salt_counter: 1,
+        salt_counter: 0,
         last_io_ns: 0,
     }
 }
@@ -191,7 +192,7 @@ pub fn Client.v3(target: std.sys.SocketAddr, user: str, level: snmp.usm.Level, a
         auth_key: [],
         priv_key: [],
         next_msg_id: 0,
-        salt_counter: 1,
+        salt_counter: 0,
         last_io_ns: 0,
     }
 }
@@ -409,10 +410,16 @@ priv fn advance_id(mut next: i64) -> i64 {
 }
 
 // Clients on one transport share a socket, so each needs its own ids to tell a late reply to
-// another client from its own. The clock is enough for that, and unlike `std.sys.Random` it
-// needs no extra capability. Picked on first use, because clients can be built in the same tick.
+// another client from its own.
 priv fn random_id() -> i64 {
-    (std.rand.splitmix_mix(std.perf.now_ns()) % MAX_ID.to_u64()).to_i64() + 1
+    (random_word() % MAX_ID.to_u64()).to_i64() + 1
+}
+
+// A starting point unlikely to repeat between clients, but not a secret: it comes from the clock,
+// which unlike `std.sys.Random` needs no extra capability. Call it on first use, not when a
+// client is built, because clients can be built in the same tick.
+priv fn random_word() -> u64 {
+    std.rand.splitmix_mix(std.perf.now_ns())
 }
 
 priv fn finish_response(move resp: snmp.pdu.Pdu) -> Vec<snmp.pdu.Varbind> fails { snmp.errors.Error } {
@@ -780,8 +787,10 @@ priv fn decode_incoming(c: Client, packet: [u8]) -> snmp.v3.Message fails { snmp
 }
 
 priv fn next_salt(mut c: Client) -> Vec<u8> {
-    let n = c.salt_counter
-    c.salt_counter += 1
+    // Clients with the same credentials share a key, so each needs its own salts: repeating one
+    // within the same engine second would repeat the AES IV.
+    let n = if c.salt_counter == 0 { random_word() } else { c.salt_counter }
+    c.salt_counter = if n == std.u64.MAX { 0 } else { n + 1 }
     let out: Vec<u8> = []
     out.push(((n >> 56) & 255).to_u8())
     out.push(((n >> 48) & 255).to_u8())
