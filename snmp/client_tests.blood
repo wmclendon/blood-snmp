@@ -252,6 +252,43 @@ test "walk stops on EndOfMibView" {
     assert result.varbinds.len() == 1
 }
 
+test "a reply with the right request-id and another community fails at once" {
+    let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
+    raw.never_reply = true
+    let pdu = snmp.pdu.request(.Response, 7, [], 0, 0)
+    raw.pending.push_back(snmp.v2c.encode(snmp.v2c.request("other", move pdu))?)
+    let agent = Shared.new_mutex(move raw)
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let c = sample_client()
+            c.next_id = 7
+            let outcome = try get_one(mut c, sysdescr()?)
+            (outcome, c.requests)
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.0 is .Err(_)
+    if result.0 is .Err(err) {
+        assert err is .Community
+    }
+    assert result.1 == 1
+}
+
+test "ids stay within 31 bits" {
+    let c = sample_client()
+    let first = take_id(mut c)
+    assert first >= 1 && first <= 2147483647
+    c.next_id = 2147483647
+    c.next_msg_id = 2147483647
+    assert take_id(mut c) == 2147483647
+    assert take_msg_id(mut c) == 2147483647
+    let id = take_id(mut c)
+    let msg_id = take_msg_id(mut c)
+    assert id >= 1 && id <= 2147483647
+    assert msg_id >= 1 && msg_id <= 2147483647
+}
+
 test "late answer to an earlier request is ignored without using an attempt" {
     let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
     raw.duplicate_reply_once = true

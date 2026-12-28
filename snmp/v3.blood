@@ -191,6 +191,21 @@ pub fn is_v3(data: [u8]) -> bool {
     false
 }
 
+/// The msgID of an SNMPv3 message, which is never encrypted. Does not verify authentication.
+pub fn peek_msg_id(data: [u8]) -> i64 fails { snmp.errors.Error } {
+    let h = snmp.ber.read_header(data, 0, data.len())?
+    if h.tag != snmp.ber.TAG_SEQUENCE {
+        fail snmp.errors.decode("SNMPv3 message is not a SEQUENCE")
+    }
+    let stop = h.header_len + h.content_len
+    let ver = snmp.ber.decode_integer(data, h.header_len, stop)?
+    if ver.0 != VERSION {
+        fail snmp.errors.Error.UnsupportedVersion(ver.0)
+    }
+    let header = decode_header(data, ver.1, stop)?
+    header.0.msg_id
+}
+
 /// Report classification for engine discovery and USM errors.
 @derive(Copy, Eq, Show)
 pub enum ReportKind {
