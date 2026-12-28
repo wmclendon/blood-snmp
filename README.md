@@ -78,7 +78,7 @@ provide { snmp.transport.Transport.Live() } {
 
 IPv4 and IPv6 targets are supported. `snmp.udp.resolve` accepts bare or bracketed IP literals (for example `::1`, `[::1]`, or `fe80::1%3`) and DNS host names; the live transport binds a UDP socket for the target address family.
 
-OID helpers: `is_prefix_of`, `suffix`, `index_arcs`, `last_arc`, `append_arc`. Value accessors: `as_str`, `as_bytes`, `as_i64`, `as_u64`, `as_oid`, `as_ip`, `as_mac`, plus `format_ip` and `format_mac`.
+OID helpers: `is_prefix_of`, `suffix`, `index_arcs`, `last_arc`, `append_arc`. Value accessors: `as_str`, `as_bytes`, `as_i64`, `as_u64`, `as_oid`, `as_ip`, `as_mac`, plus `format_ip` (IPv4 and IPv6) and `format_mac`. `as_ip` is IPv4 only; read an IPv6 address with `as_bytes`.
 
 Well-known roots live in `snmp.tables`: `SYSTEM`, `IF_TABLE`, `IF_X_TABLE`, `IP_ADDR_TABLE`, `IP_NET_TO_MEDIA`, `DOT1D_TP_FDB`, `LLDP_REM_TABLE`, `CDP_CACHE_TABLE`.
 

@@ -105,8 +105,15 @@ pub fn as_mac(v: Value) -> Option<str> {
     .None
 }
 
-/// Dotted IPv4 text. Non-4-byte inputs fall back to hex.
+/// Dotted IPv4 text for 4 bytes, or RFC 5952 IPv6 text for 16. Other lengths fall back to hex.
 pub fn format_ip(octets: Vec<u8>) -> str {
+    if octets.len() == 16 {
+        let v6: [u8; 16] = [0; 16]
+        for i in 0..16 {
+            v6[i] = octets[i]
+        }
+        return std.sys.format_ipv6(v6)
+    }
     if octets.len() != 4 {
         return hex_bytes(octets)
     }
