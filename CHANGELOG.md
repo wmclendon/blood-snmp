@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- A request that runs out of attempts now always fails with `Error.Timeout`. Before, a late reply on the way turned it into `Error.RequestId` with a made-up `got`, so a walk that could be resumed looked like it had failed for good. The client no longer returns `Error.RequestId` (#17).
+- An SNMPv3 client keeps its keys when it resynchronizes with the device's clock, instead of deriving them again. This happened on every poll when a client was reused at intervals over 150 seconds (#18).
+
 ## [0.1.0-alpha.9] - 2026-12-28
 
 - Fix a late reply to one client breaking the next client on the same `Transport.Live()`. It could fail that client with `Error.Community` or, on SNMPv3, `Error.Auth`, or be returned as the answer to another request. Each client now starts at a random request-id and msgID, and replies with another id are ignored before their community or authentication is checked (#14).
