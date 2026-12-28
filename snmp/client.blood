@@ -22,6 +22,9 @@ pub struct Options {
 /// GETBULK rejections in a row before a walk stays on GETNEXT. One is often a passing agent error.
 pub const MAX_BULK_REJECTIONS: u64 = 2
 
+/// Largest request-id or msgID sent. RFC 3412 limits msgID to 31 bits.
+priv const MAX_ID: i64 = 2147483647
+
 /// Result of a finished walk, including how many requests were sent.
 pub struct Walk {
     pub varbinds: Vec<snmp.pdu.Varbind>,
@@ -57,6 +60,7 @@ pub struct Client {
     pub target: std.sys.SocketAddr,
     pub community: str,
     pub options: Options,
+    /// Request-id of the next request. `0` picks a random one when it is sent.
     pub next_id: i64,
     pub requests: u64,
     pub version: i64,
@@ -72,7 +76,9 @@ pub struct Client {
     pub engine_time: i64,
     pub auth_key: Vec<u8>,
     pub priv_key: Vec<u8>,
+    /// SNMPv3 msgID of the next request. `0` picks a random one when it is sent.
     pub next_msg_id: i64,
+    /// SNMPv3 privacy salt of the next request. `0` picks a random one when it is sent.
     pub salt_counter: u64,
     pub last_io_ns: u64,
 }
@@ -82,13 +88,13 @@ pub fn Options.default() -> Options {
     Options { timeout_ms: 2000, retries: 2, use_bulk: true, max_rep: 25, max_results: 10000, backoff: 2, max_timeout_ms: 10000, delay_ms: 0 }
 }
 
-/// Builds an SNMPv2c client. Request ids start at 1.
+/// Builds an SNMPv2c client. Request ids start at a random number.
 pub fn Client.new(target: std.sys.SocketAddr, community: str, options: Options) -> Client {
     Client {
         target: target,
         community: community.clone(),
         options: options,
-        next_id: 1,
+        next_id: 0,
         requests: 0,
         version: 1,
         user: "",
@@ -103,8 +109,8 @@ pub fn Client.new(target: std.sys.SocketAddr, community: str, options: Options) 
         engine_time: 0,
         auth_key: [],
         priv_key: [],
-        next_msg_id: 1,
-        salt_counter: 1,
+        next_msg_id: 0,
+        salt_counter: 0,
         last_io_ns: 0,
     }
 }
@@ -170,7 +176,7 @@ pub fn Client.v3(target: std.sys.SocketAddr, user: str, level: snmp.usm.Level, a
         target: target,
         community: "",
         options: options,
-        next_id: 1,
+        next_id: 0,
         requests: 0,
         version: 3,
         user: user.clone(),
@@ -185,8 +191,8 @@ pub fn Client.v3(target: std.sys.SocketAddr, user: str, level: snmp.usm.Level, a
         engine_time: 0,
         auth_key: [],
         priv_key: [],
-        next_msg_id: 1,
-        salt_counter: 1,
+        next_msg_id: 0,
+        salt_counter: 0,
         last_io_ns: 0,
     }
 }
@@ -389,21 +395,31 @@ priv fn exchange_bulk(mut c: Client, oids: Vec<snmp.oid.Oid>, mut reps: u64) -> 
 }
 
 priv fn take_id(mut c: Client) -> i64 {
-    let id = c.next_id
-    c.next_id += 1
-    if c.next_id <= 0 {
-        c.next_id = 1
-    }
-    id
+    advance_id(mut c.next_id)
 }
 
 priv fn take_msg_id(mut c: Client) -> i64 {
-    let id = c.next_msg_id
-    c.next_msg_id += 1
-    if c.next_msg_id <= 0 {
-        c.next_msg_id = 1
-    }
+    advance_id(mut c.next_msg_id)
+}
+
+// Returns `next` and moves it on, starting from a random id when it is unset or past `MAX_ID`.
+priv fn advance_id(mut next: i64) -> i64 {
+    let id = if next >= 1 && next <= MAX_ID { next } else { random_id() }
+    next = id + 1
     id
+}
+
+// Clients on one transport share a socket, so each needs its own ids to tell a late reply to
+// another client from its own.
+priv fn random_id() -> i64 {
+    (random_word() % MAX_ID.to_u64()).to_i64() + 1
+}
+
+// A starting point unlikely to repeat between clients, but not a secret: it comes from the clock,
+// which unlike `std.sys.Random` needs no extra capability. Call it on first use, not when a
+// client is built, because clients can be built in the same tick.
+priv fn random_word() -> u64 {
+    std.rand.splitmix_mix(std.perf.now_ns())
 }
 
 priv fn finish_response(move resp: snmp.pdu.Pdu) -> Vec<snmp.pdu.Varbind> fails { snmp.errors.Error } {
@@ -492,7 +508,8 @@ priv fn exchange_v2c(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp
                 Option.Some(snmp.v2c.decode(packet)?)
             } catch {
                 err => {
-                    if err is .UnsupportedVersion(_) {
+                    // A v3 message is a late reply to a v3 client on the same transport.
+                    if err is .UnsupportedVersion(_) && !snmp.v3.is_v3(packet) {
                         fail err
                     }
                     Option.None
@@ -502,15 +519,16 @@ priv fn exchange_v2c(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp
                 continue
             }
             let msg_in = decoded.unwrap_or(snmp.v2c.Message { version: 0, community: [], pdu: snmp.pdu.request(.Get, 0, [], 0, 0) })
+            // Check the id first: a late reply to another client may have another community.
+            if msg_in.pdu.request_id != expected {
+                last_mismatch = true
+                continue
+            }
             if !snmp.v2c.community_matches(c.community, msg_in.community) {
                 fail snmp.errors.Error.Community
             }
             if !(msg_in.pdu.kind is .Response) {
                 fail snmp.errors.Error.NotResponse
-            }
-            if msg_in.pdu.request_id != expected {
-                last_mismatch = true
-                continue
             }
             return msg_in.pdu
         }
@@ -677,6 +695,15 @@ priv fn send_v3(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool, attempts: u6
                 break
             }
             let packet = reply.unwrap_or([])
+            // Check the id first: a late reply to another client may need that client's keys.
+            let msg_id = try snmp.v3.peek_msg_id(packet)
+            if msg_id is .Err(_) {
+                continue
+            }
+            if msg_id.unwrap_or(0) != expected_msg {
+                last_mismatch = true
+                continue
+            }
             let decoded = try decode_incoming(c, packet)
             if decoded is .Err(err) {
                 if err is .Auth(_) | .Priv(_) {
@@ -685,10 +712,6 @@ priv fn send_v3(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool, attempts: u6
                 continue
             }
             let msg = decoded.unwrap_or(empty_message())
-            if msg.header.msg_id != expected_msg {
-                last_mismatch = true
-                continue
-            }
             if msg.usm.engine_id.len() > 0 {
                 c.engine_boots = msg.usm.boots
                 c.engine_time = msg.usm.time
@@ -764,8 +787,10 @@ priv fn decode_incoming(c: Client, packet: [u8]) -> snmp.v3.Message fails { snmp
 }
 
 priv fn next_salt(mut c: Client) -> Vec<u8> {
-    let n = c.salt_counter
-    c.salt_counter += 1
+    // Clients with the same credentials share a key, so each needs its own salts: repeating one
+    // within the same engine second would repeat the AES IV.
+    let n = if c.salt_counter == 0 { random_word() } else { c.salt_counter }
+    c.salt_counter = if n == std.u64.MAX { 0 } else { n + 1 }
     let out: Vec<u8> = []
     out.push(((n >> 56) & 255).to_u8())
     out.push(((n >> 48) & 255).to_u8())

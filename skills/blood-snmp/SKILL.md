@@ -147,6 +147,7 @@ fn poll_macs(host: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
 - `for_n_unordered` runs at most 64 at once, whatever limit you pass. Separate `fork`s go higher (100 is tested).
 - Handle errors inside the worker, so one dead device doesn't stop the rest.
 - Never poll one device from two workers. Pacing is per `Client`.
+- Clients for one device, such as one per community, can take turns on one `Transport.Live()`. In `v0.1.0-alpha.8` and earlier, give each its own, or a late reply to one can break the next.
 
 ## Read results
 

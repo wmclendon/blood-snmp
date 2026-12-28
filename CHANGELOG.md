@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.9] - 2026-12-28
+
+- Fix a late reply to one client breaking the next client on the same `Transport.Live()`. It could fail that client with `Error.Community` or, on SNMPv3, `Error.Auth`, or be returned as the answer to another request. Each client now starts at a random request-id and msgID, and replies with another id are ignored before their community or authentication is checked (#14).
+- An SNMPv2c client now ignores late SNMPv3 replies on a shared transport instead of failing with `Error.UnsupportedVersion`.
+- Keep request-ids and msgIDs within 31 bits.
+- Start each SNMPv3 client's privacy salt at a random value instead of 1. Before, two `authPriv` clients with the same credentials could reuse an AES key and IV (#16).
+
 ## [0.1.0-alpha.8] - 2026-12-27
 
 - `snmp.value.format_ip` now formats 16-byte addresses as IPv6 text, such as `2001:db8::2`, instead of hex bytes (#12).

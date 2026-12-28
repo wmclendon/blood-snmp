@@ -1,7 +1,7 @@
 namespace snmp
 
-/// Library version. Matches the `v0.1.0-alpha.8` Git tag.
-pub const VERSION: str = "0.1.0-alpha.8"
+/// Library version. Matches the `v0.1.0-alpha.9` Git tag.
+pub const VERSION: str = "0.1.0-alpha.9"
 
 // Pure-Blood SNMP client library: SNMPv2c and SNMPv3 USM, read-only.
 
