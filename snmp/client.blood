@@ -490,7 +490,6 @@ priv fn receive_before(mut c: Client, deadline: u64) -> Option<Vec<u8>> needs { 
 
 priv fn exchange_v2c(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     let attempts = c.options.retries + 1
-    let last_mismatch = false
     let expected = req.request_id
     for i in 0..attempts {
         if shrink && i > 0 {
@@ -521,7 +520,6 @@ priv fn exchange_v2c(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp
             let msg_in = decoded.unwrap_or(snmp.v2c.Message { version: 0, community: [], pdu: snmp.pdu.request(.Get, 0, [], 0, 0) })
             // Check the id first: a late reply to another client may have another community.
             if msg_in.pdu.request_id != expected {
-                last_mismatch = true
                 continue
             }
             if !snmp.v2c.community_matches(c.community, msg_in.community) {
@@ -533,27 +531,18 @@ priv fn exchange_v2c(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp
             return msg_in.pdu
         }
     }
-    if last_mismatch {
-        fail snmp.errors.Error.RequestId { expected: expected, got: expected + 1 }
-    }
     fail snmp.errors.Error.Timeout { attempts: attempts, target: std.sys.SocketAddr.text(c.target) }
 }
 
 priv fn exchange_v3(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp.pdu.Pdu needs { snmp.transport.Transport } fails { snmp.errors.Error } {
     discover(mut c)?
     let attempts = c.options.retries + 1
-    let last_mismatch = false
-    let expected = req.request_id
     let resyncs: u64 = 0
     loop {
         let msg_id = take_msg_id(mut c)
         let outcome = send_v3(mut c, mut req, shrink, attempts, msg_id)?
         if outcome.kind is .ResponsePdu {
             return outcome.pdu
-        }
-        if outcome.kind is .Mismatch {
-            last_mismatch = true
-            break
         }
         if outcome.kind is .Timeout {
             break
@@ -567,9 +556,6 @@ priv fn exchange_v3(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool) -> snmp.
         }
         fail snmp.errors.auth("unexpected SNMPv3 exchange result")
     }
-    if last_mismatch {
-        fail snmp.errors.Error.RequestId { expected: expected, got: expected + 1 }
-    }
     fail snmp.errors.Error.Timeout { attempts: attempts, target: std.sys.SocketAddr.text(c.target) }
 }
 
@@ -578,7 +564,6 @@ priv enum OutcomeKind {
     ResponsePdu
     Resync
     Timeout
-    Mismatch
 }
 
 priv struct Outcome {
@@ -638,7 +623,10 @@ priv fn discover(mut c: Client) -> () needs { snmp.transport.Transport } fails {
     fail snmp.errors.Error.Timeout { attempts: attempts, target: std.sys.SocketAddr.text(c.target) }
 }
 
+// Takes on the engine's ID and clock. Deriving a key hashes 1 MiB, so keys are kept while the
+// engine ID they are localized to stays the same.
 priv fn apply_engine(mut c: Client, engine_id: Vec<u8>, boots: i64, time: i64) -> () fails { snmp.errors.Error } {
+    let same_engine = c.engine_id == engine_id
     c.engine_id = engine_id.clone()
     c.engine_boots = boots
     c.engine_time = time
@@ -646,14 +634,17 @@ priv fn apply_engine(mut c: Client, engine_id: Vec<u8>, boots: i64, time: i64) -
         if c.auth_proto is .None {
             fail snmp.errors.auth("authNoPriv/authPriv requires an authentication protocol")
         }
-        c.auth_key = snmp.usm.localized_key(c.auth_proto, c.auth_pass, c.engine_id)?
+        if !same_engine || c.auth_key.len() == 0 {
+            c.auth_key = snmp.usm.localized_key(c.auth_proto, c.auth_pass, c.engine_id)?
+        }
     }
     if snmp.usm.Level.needs_priv(c.level) {
         if c.priv_proto is .None {
             fail snmp.errors.priv_fail("authPriv requires a privacy protocol")
         }
-        let localized = snmp.usm.localized_key(c.auth_proto, c.priv_pass, c.engine_id)?
-        c.priv_key = localized
+        if !same_engine || c.priv_key.len() == 0 {
+            c.priv_key = snmp.usm.localized_key(c.auth_proto, c.priv_pass, c.engine_id)?
+        }
     }
 }
 
@@ -681,7 +672,6 @@ priv fn encode_request(mut c: Client, msg_id: i64, move pdu: snmp.pdu.Pdu) -> Ve
 }
 
 priv fn send_v3(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool, attempts: u64, expected_msg: i64) -> Outcome needs { snmp.transport.Transport } fails { snmp.errors.Error } {
-    let last_mismatch = false
     let expected_id = req.request_id
     for i in 0..attempts {
         if shrink && i > 0 {
@@ -701,7 +691,6 @@ priv fn send_v3(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool, attempts: u6
                 continue
             }
             if msg_id.unwrap_or(0) != expected_msg {
-                last_mismatch = true
                 continue
             }
             let decoded = try decode_incoming(c, packet)
@@ -742,14 +731,10 @@ priv fn send_v3(mut c: Client, mut req: snmp.pdu.Pdu, shrink: bool, attempts: u6
                 fail snmp.errors.Error.NotResponse
             }
             if msg.scoped.pdu.request_id != expected_id {
-                last_mismatch = true
                 continue
             }
             return Outcome { kind: .ResponsePdu, pdu: msg.scoped.pdu }
         }
-    }
-    if last_mismatch {
-        return Outcome { kind: .Mismatch, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
     }
     Outcome { kind: .Timeout, pdu: snmp.pdu.request(.Get, 0, [], 0, 0) }
 }

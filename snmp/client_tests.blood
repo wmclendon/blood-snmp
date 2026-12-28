@@ -98,7 +98,7 @@ test "malformed reply is retried and then times out" {
     }
 }
 
-test "wrong request-id is reported after retries" {
+test "replies with the wrong request-id end in a timeout" {
     let raw = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
     raw.wrong_id = true
     let agent = Shared.new_mutex(move raw)
@@ -115,7 +115,7 @@ test "wrong request-id is reported after retries" {
     let outcome = got?
     assert outcome is .Err(_)
     if outcome is .Err(err) {
-        assert err is .RequestId { .. }
+        assert err is .Timeout { .. }
     }
 }
 
@@ -291,6 +291,14 @@ test "the salt counter passes its largest value" {
     assert sent_salt(mut c)? != last
 }
 
+test "a new engine ID replaces the keys" {
+    let c = auth_priv_client()?
+    let engine = std.bytes.of_str("replaced-device")
+    apply_engine(mut c, engine, 1, 100)?
+    assert c.auth_key == snmp.usm.localized_key(.Sha1, "authpass1234", engine)?
+    assert c.priv_key == snmp.usm.localized_key(.Sha1, "privpass1234", engine)?
+}
+
 // A client that has already discovered an engine.
 priv fn auth_priv_client() -> Client fails { snmp.errors.Error } {
     let c = Client.v3(target(), "v3authprivsha", .AuthPriv, .Sha1, "authpass1234", .Aes128, "privpass1234", "", Options.default())
@@ -302,6 +310,43 @@ priv fn auth_priv_client() -> Client fails { snmp.errors.Error } {
 priv fn sent_salt(mut c: Client) -> Vec<u8> fails { snmp.errors.Error } {
     let bytes = encode_request(mut c, 1, snmp.pdu.request(.Get, 1, [], 0, 0))?
     snmp.v3.decode(bytes, c.auth_proto, c.auth_key, c.priv_key)?.usm.priv_params
+}
+
+test "a walk resumes after a late reply and a timeout" {
+    let agent = Shared.new_mutex(snmp.transport.Agent.from_mib(snmp.mock.system_mib()))
+    let got = try {
+        provide { snmp.transport.Transport.Memory(agent.share()) } {
+            let opts = Options { timeout_ms: 20, retries: 0, use_bulk: false }
+            let c = Client.new(target(), "public", opts)
+            let w = Walker.new(c, system_root()?)
+            Shared.with_mutex(agent) { mut a =>
+                a.duplicate_reply_once = true
+            }
+            let seen = Walker.next(mut w, mut c)?.unwrap_or([]).len()
+            Shared.with_mutex(agent) { mut a =>
+                a.never_reply = true
+            }
+            let stalled = try Walker.next(mut w, mut c)
+            Shared.with_mutex(agent) { mut a =>
+                a.never_reply = false
+            }
+            loop {
+                let batch = Walker.next(mut w, mut c)?
+                if batch is .None {
+                    break
+                }
+                seen += batch.unwrap_or([]).len()
+            }
+            (stalled, seen)
+        }
+    }
+    release_agent(move agent)
+    let result = got?
+    assert result.0 is .Err(_)
+    if result.0 is .Err(err) {
+        assert err is .Timeout { .. }
+    }
+    assert result.1 == 7
 }
 
 test "ids stay within 31 bits" {

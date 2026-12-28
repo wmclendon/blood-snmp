@@ -13,11 +13,11 @@ pub enum Error {
     Dns { host: str }
     /// Socket, poll, or other network I/O failed.
     Network { detail: str }
-    /// No matching response arrived after the configured attempts.
+    /// No matching response arrived after the configured attempts. Replies with another id are ignored.
     Timeout { attempts: u64, target: str }
     /// The agent answered with a non-zero SNMP error-status.
     Snmp { status: str, code: i64, index: u64 }
-    /// A response request-id did not match the outstanding request.
+    /// A response request-id did not match the outstanding request. The client reports `Timeout` instead.
     RequestId { expected: i64, got: i64 }
     /// The peer spoke a version other than the one requested.
     UnsupportedVersion { version: i64 }
