@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.0-alpha.8] - 2026-12-27
+
+- `snmp.value.format_ip` now formats 16-byte addresses as IPv6 text, such as `2001:db8::2`, instead of hex bytes (#12).
+
 ## [0.1.0-alpha.7] - 2026-12-27
 
 - Add streaming walks: `snmp.client.Walker` returns varbinds and `snmp.tables.TableWalker` returns complete rows, one small batch at a time, without holding the whole result in memory. `walk`, `walk_table`, and `walk_columns` now run on them.

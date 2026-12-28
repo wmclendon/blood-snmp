@@ -153,6 +153,7 @@ fn poll_macs(host: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
 - `Row.index` holds the instance arcs, and `Cell.column` the full column OID. Rows can be sparse, so match cells by column, not by position.
 - Decode index arcs with `row.index.arcs`. For ARP they are ifIndex and then four IPv4 octets; for `DOT1D_TP_FDB`, six MAC octets.
 - Accessors return `Option`: `as_str`, `as_bytes`, `as_i64`, `as_u64`, `as_oid`, `as_ip`, `as_mac`. `as_str` is `.None` for bytes that are not UTF-8.
+- `format_ip` takes 4 bytes (IPv4) or 16 (IPv6, `v0.1.0-alpha.8` or later); other lengths come back as hex. `as_ip` is IPv4 only, so read an IPv6 address with `as_bytes`.
 - Copy a value out of a varbind or cell with `snmp.mock.clone_value(v)`.
 - A GET of a missing object succeeds with `.NoSuchObject` or `.NoSuchInstance`. Check with `snmp.value.is_exception`.
 
