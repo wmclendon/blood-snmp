@@ -2,7 +2,7 @@ namespace bsnmpwalk
 
 /// `bsnmpwalk` command-line flags.
 @derive(cli.Command)
-@cli.Command(name: "bsnmpwalk", about: "Walk or get SNMP OIDs using the pure-Blood snmp library", version: "0.1.0-alpha.10")
+@cli.Command(name: "bsnmpwalk", about: "Walk or get SNMP OIDs using the pure-Blood snmp library", version: "0.1.0-alpha.11")
 pub struct Args {
     @cli.Command(short: "c", long: "community", default: "public", help: "SNMPv2c community string")
     community: str,
@@ -56,7 +56,7 @@ pub struct Args {
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     try {
-        let parsed = cli.parse_versioned<bsnmpwalk.Args>("bsnmpwalk", "0.1.0-alpha.10", args)?
+        let parsed = cli.parse_versioned<bsnmpwalk.Args>("bsnmpwalk", "0.1.0-alpha.11", args)?
         run(parsed)?
     } catch {
         cli.Usage { message, usage: _, code, kind } => {
