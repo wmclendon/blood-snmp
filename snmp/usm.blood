@@ -130,7 +130,7 @@ pub fn verify_tag(proto: AuthProto, key: [u8], message: [u8], tag: [u8]) -> bool
     std.crypto.ct_eq(expect, tag)
 }
 
-/// HMAC-MD5 built from `std.crypto.md5` (Blood 0.0.25 has no public HMAC-MD5).
+/// HMAC-MD5 built from `std.crypto.md5` (Blood 0.0.26 has no public HMAC-MD5).
 pub fn hmac_md5(key: [u8], data: [u8]) -> Vec<u8> {
     let block: u64 = 64
     let prepared = if key.len() > block {
