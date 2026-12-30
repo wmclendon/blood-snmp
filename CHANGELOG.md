@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.0-alpha.13] - 2026-12-30
+
+- Upgrade the workspace toolchain to Blood `0.0.28` and pin it in `workspace.blood`. The library and `bsnmpwalk` needed no code changes.
+- Refresh the vendored upstream Blood agent skill (tag `v0.0.28`) in `.claude/skills/blood/`.
+- Update CI to the `v0.0.28` setup-blood action.
+
 ## [0.1.0-alpha.12] - 2026-12-30
 
 - Upgrade the workspace toolchain to Blood `0.0.27` and pin it in `workspace.blood`. The library and `bsnmpwalk` needed no code changes.
