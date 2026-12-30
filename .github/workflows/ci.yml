@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
 
       # Installs the version pinned by `toolchain` in workspace.blood.
-      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
         with:
           cache: "false"
 

@@ -6,11 +6,11 @@ Repository: https://github.com/wmclendon/blood-snmp
 
 The library has no C/FFI and no `net-snmp` dependency. It supports read-only SNMPv2c and SNMPv3 USM: `GET`, `GETNEXT`, `GETBULK`, `walk`, and table-aware multi-column walks.
 
-Pinned toolchain: **Blood v0.0.26**. Blood is pre-alpha; APIs can change before 1.0.
+Pinned toolchain: **Blood v0.0.27**. Blood is pre-alpha; APIs can change before 1.0.
 
-**Crypto disclaimer:** Blood's `std.crypto` is early pre-alpha and unaudited. SNMPv3 authentication and privacy in this library are not for production security use until that changes. AES-128-CFB uses a pure-Blood AES-128 block encrypt because Blood 0.0.26 does not export a public raw AES block or CFB mode.
+**Crypto disclaimer:** Blood's `std.crypto` is early pre-alpha and unaudited. SNMPv3 authentication and privacy in this library are not for production security use until that changes. AES-128-CFB uses a pure-Blood AES-128 block encrypt because Blood 0.0.27 does not export a public raw AES block or CFB mode.
 
-This is the `v0.1.0-alpha.11` release. The Git tag is `v0.1.0-alpha.11`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.11`.
+This is the `v0.1.0-alpha.12` release. The Git tag is `v0.1.0-alpha.12`. Blood's package manifest accepts the pre-release version, so `package.blood` uses `0.1.0-alpha.12`.
 
 ## Install Blood
 
@@ -21,7 +21,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
 
-Use Blood **v0.0.26**. Clang 16+ and `lld` are required on Linux.
+Use Blood **v0.0.27**. Clang 16+ and `lld` are required on Linux.
 
 ## Build, test, and install `bsnmpwalk`
 
@@ -157,14 +157,14 @@ SNMPv3 USM:
 
 ## Depend on `snmp`
 
-Add the library from Git tag `v0.1.0-alpha.11`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
+Add the library from Git tag `v0.1.0-alpha.12`. External Git packages get no capabilities by default, so grant `.Net` and `.Clock` for live UDP, DNS, poll timeouts, and the clock:
 
 ```blood
 Package {
     name: "my-app"
     version: "0.1.0"
     deps: [
-        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.11", path: "snmp" }, caps: [.Net, .Clock] }
+        Dep { name: "snmp", source: .Git { url: "https://github.com/wmclendon/blood-snmp.git", tag: "v0.1.0-alpha.12", path: "snmp" }, caps: [.Net, .Clock] }
     ]
 }
 ```
@@ -183,7 +183,7 @@ provide { snmp.transport.Transport.Live() } {
 }
 ```
 
-For a local checkout, Blood 0.0.26 path dependencies must be members of a workspace at their common ancestor:
+For a local checkout, Blood 0.0.27 path dependencies must be members of a workspace at their common ancestor:
 
 ```blood
 Workspace { members: ["my-app", "blood-snmp/snmp"] }
@@ -279,8 +279,8 @@ Blood packages keep sources at the package root (`blood new --lib`), not under `
 - SNMPv3 privacy is AES-128 only. DES is not implemented.
 - Community strings and `noAuthNoPriv` payloads travel without encryption. Do not log secrets.
 - One request at a time per client. `walk_table_all` cannot stream.
-- Receive timeouts use a non-blocking socket plus `std.sys.Poll`; Blood 0.0.26 has no public `SO_RCVTIMEO` setter.
-- Blood 0.0.26 `std.crypto` publishes HMAC-SHA1/SHA-256 and MD5, but not HMAC-MD5 or raw AES. This library builds HMAC-MD5 from MD5 and implements AES-128-CFB in pure Blood.
+- Receive timeouts use a non-blocking socket plus `std.sys.Poll`; Blood 0.0.27 has no public `SO_RCVTIMEO` setter.
+- Blood 0.0.27 `std.crypto` publishes HMAC-SHA1/SHA-256 and MD5, but not HMAC-MD5 or raw AES. This library builds HMAC-MD5 from MD5 and implements AES-128-CFB in pure Blood.
 
 ## License
 
