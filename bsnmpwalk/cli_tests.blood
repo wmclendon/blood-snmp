@@ -210,7 +210,7 @@ test "in-process CLI walk against an IPv6 live UDP mock responder" {
 }
 
 priv fn parse_ok(args: Vec<str>) -> Args fails { cli.Usage } {
-    cli.parse_versioned<bsnmpwalk.Args>("bsnmpwalk", "0.1.0-alpha.11", args)?
+    cli.parse_versioned<bsnmpwalk.Args>("bsnmpwalk", "0.1.0-alpha.12", args)?
 }
 
 test "CLI parses SNMPv3 USM flags" {
