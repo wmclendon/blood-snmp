@@ -85,11 +85,10 @@ test "text and JSON formatting of sample varbinds" {
 
 test "in-process CLI walk against the live UDP mock responder" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let bound = snmp.udp.bind_loopback()?
-        let raw = bound.0
-        let port = bound.1
+        let (fd, port) = snmp.udp.bind_loopback()?
+        defer std.sys.Net.close_quiet(move fd)
         let code = scope {
-            let task = fork { serve_system(raw) }
+            let task = fork { serve_system(fd) }
             let args = Args {
                 community: "public",
                 version: "2c",
@@ -126,11 +125,10 @@ test "in-process CLI walk against the live UDP mock responder" {
 
 test "in-process CLI walk stops at --max-results" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let bound = snmp.udp.bind_loopback()?
-        let raw = bound.0
-        let port = bound.1
+        let (fd, port) = snmp.udp.bind_loopback()?
+        defer std.sys.Net.close_quiet(move fd)
         let outcome = scope {
-            let task = fork { serve_system(raw) }
+            let task = fork { serve_system(fd) }
             let args = Args {
                 community: "public",
                 version: "2c",
@@ -170,11 +168,10 @@ test "in-process CLI walk stops at --max-results" {
 
 test "in-process CLI walk against an IPv6 live UDP mock responder" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let bound = snmp.udp.bind_loopback_v6()?
-        let raw = bound.0
-        let port = bound.1
+        let (fd, port) = snmp.udp.bind_loopback_v6()?
+        defer std.sys.Net.close_quiet(move fd)
         let code = scope {
-            let task = fork { serve_system(raw) }
+            let task = fork { serve_system(fd) }
             let args = Args {
                 community: "public",
                 version: "2c",
@@ -228,6 +225,6 @@ test "CLI parses SNMPv3 USM flags" {
     assert parse_priv("AES")? is .Aes128
 }
 
-priv fn serve_system(raw: i32) needs { std.sys.Net, std.sys.Poll } {
-    snmp.mock.serve_udp(raw, snmp.mock.system_mib(), 32, 0, 800_000_000)
+priv fn serve_system(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    snmp.mock.serve_udp(fd, snmp.mock.system_mib(), 32, 0, 800_000_000)
 }

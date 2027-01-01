@@ -2,11 +2,10 @@ namespace snmp.client
 
 test "live UDP GET against an in-process mock responder" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let bound = snmp.udp.bind_loopback()?
-        let raw = bound.0
-        let port = bound.1
+        let (fd, port) = snmp.udp.bind_loopback()?
+        defer std.sys.Net.close_quiet(move fd)
         let text = scope {
-            let task = fork { serve_system(raw) }
+            let task = fork { serve_system(fd) }
             let got = try {
                 provide { snmp.transport.Transport.Live() } {
                     let opts = Options { timeout_ms: 500, retries: 2, use_bulk: true, max_rep: 25, max_results: 100 }
@@ -32,11 +31,10 @@ test "live UDP GET against an in-process mock responder" {
 
 test "live UDP IPv6 GET and walk against an in-process mock responder" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let bound = snmp.udp.bind_loopback_v6()?
-        let raw = bound.0
-        let port = bound.1
+        let (fd, port) = snmp.udp.bind_loopback_v6()?
+        defer std.sys.Net.close_quiet(move fd)
         let counts = scope {
-            let task = fork { serve_system(raw) }
+            let task = fork { serve_system(fd) }
             let got = try {
                 provide { snmp.transport.Transport.Live() } {
                     let opts = Options { timeout_ms: 500, retries: 2, use_bulk: true, max_rep: 25, max_results: 100 }
@@ -103,11 +101,10 @@ test "live UDP send failure reports a non-empty network detail" {
 
 test "live UDP retry succeeds after the mock drops the first request" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let bound = snmp.udp.bind_loopback()?
-        let raw = bound.0
-        let port = bound.1
+        let (fd, port) = snmp.udp.bind_loopback()?
+        defer std.sys.Net.close_quiet(move fd)
         let got = scope {
-            let task = fork { serve_drop_first(raw) }
+            let task = fork { serve_drop_first(fd) }
             let result = try {
                 provide { snmp.transport.Transport.Live() } {
                     let opts = Options { timeout_ms: 200, retries: 2, use_bulk: true, max_rep: 25, max_results: 100 }
@@ -129,11 +126,10 @@ test "live UDP retry succeeds after the mock drops the first request" {
 
 test "live UDP timeout when the mock never answers" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let bound = snmp.udp.bind_loopback()?
-        let raw = bound.0
-        let port = bound.1
+        let (fd, port) = snmp.udp.bind_loopback()?
+        defer std.sys.Net.close_quiet(move fd)
         let timed_out = scope {
-            let task = fork { serve_silent(raw) }
+            let task = fork { serve_silent(fd) }
             let result = try {
                 provide { snmp.transport.Transport.Live() } {
                     let opts = Options { timeout_ms: 80, retries: 1, use_bulk: true, max_rep: 25, max_results: 100 }
@@ -158,11 +154,10 @@ test "live UDP timeout when the mock never answers" {
 
 test "live UDP walk GETNEXT and GETBULK against the mock responder" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let bound = snmp.udp.bind_loopback()?
-        let raw = bound.0
-        let port = bound.1
+        let (fd, port) = snmp.udp.bind_loopback()?
+        defer std.sys.Net.close_quiet(move fd)
         let counts = scope {
-            let task = fork { serve_system(raw) }
+            let task = fork { serve_system(fd) }
             let got = try {
                 provide { snmp.transport.Transport.Live() } {
                     let bulk_opts = Options { timeout_ms: 500, retries: 2, use_bulk: true, max_rep: 25, max_results: 100 }
@@ -195,11 +190,10 @@ test "live UDP walk GETNEXT and GETBULK against the mock responder" {
 }
 
 priv fn delayed_roundtrip(v6: bool) -> (u64, u64) needs { std.sys.Host, std.tasks.Tasks } fails { snmp.errors.Error } {
-    let bound = if v6 { snmp.udp.bind_loopback_v6()? } else { snmp.udp.bind_loopback()? }
-    let raw = bound.0
-    let port = bound.1
+    let (fd, port) = if v6 { snmp.udp.bind_loopback_v6()? } else { snmp.udp.bind_loopback()? }
+    defer std.sys.Net.close_quiet(move fd)
     scope {
-        let task = fork { serve_delayed(raw) }
+        let task = fork { serve_delayed(fd) }
         let result = try {
             provide { snmp.transport.Transport.Live() } {
                 let opts = Options { timeout_ms: 100, retries: 2, use_bulk: true, max_rep: 2, max_results: 100 }
@@ -219,17 +213,15 @@ priv fn delayed_roundtrip(v6: bool) -> (u64, u64) needs { std.sys.Host, std.task
     }
 }
 
-priv fn serve_delayed(raw: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    snmp.mock.serve_udp_delayed(raw, snmp.mock.system_mib(), 32, 150_000_000, 2_000_000_000)
+priv fn serve_delayed(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    snmp.mock.serve_udp_delayed(fd, snmp.mock.system_mib(), 32, 150_000_000, 2_000_000_000)
 }
 
-priv fn serve_drop_first(raw: i32) needs { std.sys.Net, std.sys.Poll } {
-    snmp.mock.serve_udp(raw, snmp.mock.system_mib(), 64, 1, 800_000_000)
+priv fn serve_drop_first(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    snmp.mock.serve_udp(fd, snmp.mock.system_mib(), 64, 1, 800_000_000)
 }
 
-priv fn serve_silent(raw: i32) needs { std.sys.Net, std.sys.Poll } {
-    let fd = std.os.from_raw(raw)
-    defer std.sys.Net.close_quiet(move fd)
+priv fn serve_silent(fd: std.os.Fd) needs { std.sys.Poll } {
     let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
     let registered = try {
         std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
@@ -246,14 +238,12 @@ priv fn serve_silent(raw: i32) needs { std.sys.Net, std.sys.Poll } {
     std.sys.Poll.close(mut poll) ?? ()
 }
 
-priv fn serve_system(raw: i32) needs { std.sys.Net, std.sys.Poll } {
-    snmp.mock.serve_udp(raw, snmp.mock.system_mib(), 64, 0, 800_000_000)
+priv fn serve_system(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    snmp.mock.serve_udp(fd, snmp.mock.system_mib(), 64, 0, 800_000_000)
 }
 
 /// Answers up to two requests, sending every reply twice.
-priv fn serve_twice(raw: i32) needs { std.sys.Net, std.sys.Poll } {
-    let fd = std.os.from_raw(raw)
-    defer std.sys.Net.close_quiet(move fd)
+priv fn serve_twice(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
     let agent = snmp.transport.Agent.from_mib(snmp.mock.system_mib())
     try {
         let poll = std.sys.Poll.open()?
@@ -283,11 +273,10 @@ priv fn serve_twice(raw: i32) needs { std.sys.Net, std.sys.Poll } {
 /// Reads sysName with community "one", then sysDescr with a second client on the same transport.
 /// Returns the OID that the second client got.
 priv fn second_client_reads(community: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { snmp.errors.Error } {
-    let bound = snmp.udp.bind_loopback()?
-    let raw = bound.0
-    let port = bound.1
+    let (fd, port) = snmp.udp.bind_loopback()?
+    defer std.sys.Net.close_quiet(move fd)
     scope {
-        let task = fork { serve_twice(raw) }
+        let task = fork { serve_twice(fd) }
         let result = try {
             provide { snmp.transport.Transport.Live() } {
                 let opts = Options { timeout_ms: 300, retries: 0 }

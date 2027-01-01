@@ -4,7 +4,7 @@ Keep changes focused and covered by tests.
 
 ## Setup
 
-Blood **v0.0.28** is the pinned toolchain. Clang 16+ and `lld` are required on Linux.
+Blood **v0.0.30** is the pinned toolchain. Linux needs `lld` and Clang 16+ (18+ on arm64). macOS arm64 needs Apple Clang 17+ or upstream Clang 18+.
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh

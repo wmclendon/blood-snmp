@@ -220,10 +220,8 @@ priv fn vb(move arcs: Vec<u32>, move value: snmp.value.Value) -> snmp.pdu.Varbin
 }
 
 /// Serves SNMP on an already-bound UDP socket until `max_requests` have been answered
-/// or `idle_timeout_ns` passes with no datagram.
-pub fn serve_udp(raw: i32, move mib: Vec<snmp.pdu.Varbind>, max_requests: u64, drop_first: u64, idle_timeout_ns: u64) needs { std.sys.Net, std.sys.Poll } {
-    let fd = std.os.from_raw(raw)
-    defer std.sys.Net.close_quiet(move fd)
+/// or `idle_timeout_ns` passes with no datagram. The caller closes `fd`.
+pub fn serve_udp(fd: std.os.Fd, move mib: Vec<snmp.pdu.Varbind>, max_requests: u64, drop_first: u64, idle_timeout_ns: u64) needs { std.sys.Net, std.sys.Poll } {
     let agent = snmp.transport.Agent.from_mib(move mib)
     agent.drop_left = drop_first
     let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
@@ -272,10 +270,8 @@ priv struct DelayedReply {
 }
 
 /// Serves SNMP on an already-bound UDP socket, delaying each distinct request's reply by
-/// `delay_ns` and ignoring retry duplicates until the reply is sent.
-pub fn serve_udp_delayed(raw: i32, move mib: Vec<snmp.pdu.Varbind>, max_requests: u64, delay_ns: u64, idle_timeout_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let fd = std.os.from_raw(raw)
-    defer std.sys.Net.close_quiet(move fd)
+/// `delay_ns` and ignoring retry duplicates until the reply is sent. The caller closes `fd`.
+pub fn serve_udp_delayed(fd: std.os.Fd, move mib: Vec<snmp.pdu.Varbind>, max_requests: u64, delay_ns: u64, idle_timeout_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let agent = snmp.transport.Agent.from_mib(move mib)
     let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
     defer { std.sys.Poll.close(mut poll) ?? () }
