@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.14] - 2027-01-01
+
+- Upgrade the workspace toolchain from Blood `0.0.28` to `0.0.30` and pin it in `workspace.blood`. On macOS arm64, Blood `0.0.30` needs Apple Clang 17+ or upstream Clang 18+. On Linux arm64 it needs Clang 18+.
+- **Breaking:** `snmp.udp.bind_loopback` and `bind_loopback_v6` return an owned `std.os.Fd` instead of a raw `i32`. `snmp.mock.serve_udp` and `serve_udp_delayed` borrow that `Fd` and no longer close it, so the caller does. Since Blood `0.0.29`, turning a raw descriptor back into an `Fd` needs `std.os.Libc`, which would have forced an FFI grant on every package that depends on `snmp`.
+- The live UDP transport holds its sockets as owned `Fd`s for the same reason. Its behavior and required capabilities are unchanged.
+- Refresh the vendored upstream Blood agent skill (tag `v0.0.30`) in `.claude/skills/blood/`.
+- Update CI to the `v0.0.30` setup-blood action.
+
 ## [0.1.0-alpha.13] - 2026-12-30
 
 - Upgrade the workspace toolchain to Blood `0.0.28` and pin it in `workspace.blood`. The library and `bsnmpwalk` needed no code changes.
